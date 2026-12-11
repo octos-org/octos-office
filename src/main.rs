@@ -1,0 +1,212 @@
+mod docx;
+mod fonts;
+mod mcp;
+mod ooxml;
+mod pptx;
+mod read;
+mod xlsx;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand};
+use eyre::Result;
+use serde::Deserialize;
+
+#[derive(Parser)]
+#[command(
+    name = "octos-office",
+    version,
+    about = "Standalone Office & PPTX CLI and MCP server for Octos (DOCX, XLSX, PPTX)"
+)]
+struct Cli {
+    /// Workspace root directory for generated files
+    #[arg(long, env = "OCTOS_SESSION_WORKSPACE", global = true)]
+    workspace: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run as an MCP server (stdio by default, or --http <addr>)
+    Mcp {
+        #[arg(long, env = "OCTOS_OFFICE_HTTP")]
+        http: Option<String>,
+    },
+    /// Generate a DOCX, XLSX, or PPTX document from a JSON specification file
+    Create { spec: PathBuf },
+    /// Extract readable text from a .docx, .xlsx, or .pptx file
+    Extract { file: PathBuf },
+    /// Safely unpack an OOXML archive into a directory
+    Unpack { file: PathBuf, output_dir: PathBuf },
+    /// Pack an unpacked OOXML directory into a .docx/.xlsx/.pptx file
+    Pack { input_dir: PathBuf, output: PathBuf },
+    /// List system fonts discovered at runtime
+    Fonts,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum CreateSpec {
+    Docx(docx::DocxInput),
+    Xlsx(xlsx::XlsxInput),
+    Pptx(pptx::PptxInput),
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "octos_office=info".into()),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let workspace = match cli.workspace {
+        Some(p) => p,
+        None => std::env::current_dir()?,
+    };
+
+    match cli.command.unwrap_or(Command::Mcp { http: None }) {
+        Command::Mcp { http } => {
+            let server = Arc::new(mcp::McpServer::new(workspace));
+            match http {
+                Some(bind) => mcp::serve_http(server, &bind).await,
+                None => mcp::serve_stdio(server).await,
+            }
+        }
+        Command::Create { spec } => {
+            let raw = std::fs::read_to_string(&spec)?;
+            let parsed: CreateSpec = serde_json::from_str(&raw)?;
+            let out = match parsed {
+                CreateSpec::Docx(input) => docx::generate(input, &workspace)?,
+                CreateSpec::Xlsx(input) => xlsx::generate(input, &workspace)?,
+                CreateSpec::Pptx(input) => pptx::generate(input, &workspace)?,
+            };
+            println!("{}", out.display());
+            Ok(())
+        }
+        Command::Extract { file } => {
+            println!("{}", read::extract_text(&file)?);
+            Ok(())
+        }
+        Command::Unpack { file, output_dir } => {
+            let n = read::unpack_ooxml(&file, &output_dir)?;
+            println!("Unpacked {n} files into {}", output_dir.display());
+            Ok(())
+        }
+        Command::Pack { input_dir, output } => {
+            let n = read::pack_ooxml(&input_dir, &output)?;
+            println!("Packed {n} files into {}", output.display());
+            Ok(())
+        }
+        Command::Fonts => {
+            let list = fonts::discover_system_fonts();
+            for f in &list {
+                println!("{}", f.display());
+            }
+            if list.is_empty() {
+                eprintln!(
+                    "No system fonts found (set OCTOS_OFFICE_FONT_DIR to specify a font directory)."
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn roundtrip_docx_xlsx_pptx_and_mcp_list() {
+        let dir = std::env::temp_dir().join(format!("octos-office-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let srv = mcp::McpServer::new(dir.clone());
+        let list = srv
+            .handle_message(
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+
+        // DOCX generate + extract
+        let r = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "office_create_docx",
+                    "arguments": { "output": "a.docx", "title": "Quarterly Report", "paragraphs": ["Revenue grew 42%."] }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(r["result"]["isError"], false);
+        let text = read::extract_text(&dir.join("a.docx")).unwrap();
+        assert!(text.contains("Quarterly Report"));
+        assert!(text.contains("Revenue grew 42%."));
+
+        // XLSX generate + extract
+        let r = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "office_create_xlsx",
+                    "arguments": {
+                        "output": "b.xlsx",
+                        "sheets": [{ "name": "Summary", "rows": [["Metric", "Value"], ["ARR", 1200]] }]
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(r["result"]["isError"], false);
+        let text = read::extract_text(&dir.join("b.xlsx")).unwrap();
+        assert!(text.contains("Summary"));
+        assert!(text.contains("ARR"));
+        assert!(text.contains("1200"));
+
+        // PPTX generate + extract
+        let r = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "office_create_pptx",
+                    "arguments": {
+                        "output": "c.pptx",
+                        "slides": [{ "title": "Octos v3-slim", "bullets": ["Lean core", "On-demand MCP extensions"] }]
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(r["result"]["isError"], false);
+        let text = read::extract_text(&dir.join("c.pptx")).unwrap();
+        assert!(text.contains("Octos v3-slim"));
+        assert!(text.contains("On-demand MCP extensions"));
+
+        // Unpack + repack
+        let unpacked = dir.join("unpacked");
+        let n = read::unpack_ooxml(&dir.join("c.pptx"), &unpacked).unwrap();
+        assert!(n > 0);
+        let repacked = dir.join("repacked.pptx");
+        let m = read::pack_ooxml(&unpacked, &repacked).unwrap();
+        assert_eq!(n, m);
+        assert!(
+            read::extract_text(&repacked)
+                .unwrap()
+                .contains("Octos v3-slim")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
