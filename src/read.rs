@@ -356,3 +356,71 @@ fn walk_dir(root: &Path, cur: &Path, out: &mut Vec<(String, PathBuf)>) -> Result
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "octos-office-sec-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_test_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let f = File::create(path).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in entries {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn unpack_rejects_zip_slip_relative_and_absolute_paths() {
+        let dir = unique_test_dir("zipslip");
+        let out_dir = dir.join("out");
+
+        // Relative parent traversal (`../escape.txt`)
+        let rel_zip = dir.join("rel.zip");
+        write_test_zip(&rel_zip, &[("../escape.txt", b"pwned")]);
+        let err = unpack_ooxml(&rel_zip, &out_dir).expect_err("must reject ../ zip-slip");
+        assert!(err.to_string().contains("unsafe archive path"), "{err}");
+        assert!(!dir.join("escape.txt").exists());
+
+        // Absolute path (`/etc/evil.txt`)
+        let abs_zip = dir.join("abs.zip");
+        write_test_zip(&abs_zip, &[("/etc/evil.txt", b"pwned")]);
+        let err = unpack_ooxml(&abs_zip, &out_dir).expect_err("must reject absolute path");
+        assert!(err.to_string().contains("unsafe archive path"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpack_rejects_zip_bomb_exceeding_entry_limit() {
+        let dir = unique_test_dir("zipbomb");
+        let bomb_zip = dir.join("bomb.zip");
+        let out_dir = dir.join("out");
+
+        // 17 MiB of zeros compresses to ~17 KiB via Deflate, exceeding MAX_ENTRY_BYTES (16 MiB).
+        let payload = vec![0u8; (MAX_ENTRY_BYTES as usize) + 1024 * 1024];
+        write_test_zip(&bomb_zip, &[("word/bomb.xml", &payload)]);
+
+        let err = unpack_ooxml(&bomb_zip, &out_dir).expect_err("must reject zip bomb");
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        assert!(!out_dir.join("word/bomb.xml").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
