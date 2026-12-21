@@ -5,7 +5,7 @@ description: "制作或修改可编辑 PPTX，尤其适用于沿用既有插画�
 
 # 可编辑 PPTX
 
-> **Octos MCP 接入约定**：通过 `octos-office` MCP 运行时，调用 `mcp__office__pptx_tool` 执行全部原生 PPTX 动作（`doctor`/`build`/`cycle`/`render`/`inspect`/`check`/`review_sheet`/`review_pack`/`patch`/`ocr`/`operations`/`page_*` 等；`cycle` 和 `review_sheet` 的紧凑 JPEG 会直接作为 MCP 图像返回）。多页或已有参考图转可编辑 PPTX 优先调用通用 `workflow_run`（参数 `{"workflow":"pptx_editable","input":{"pages":[{"id":"P01","reference":"...","background":"..."}],"deliverable":"output/deck.pptx","instructions":"...","min_score":95}}`），由宿主自动调度隔离的 Maker / Reviewer / Arbitrator 并完成 `page_assemble` 交付（无需查找或调用旧版 `peer_publish`/`peer_gather`）。
+> **Octos MCP 接入约定**：通过 `octos-office` MCP 运行时，调用 `mcp__office__pptx_tool` 执行全部原生 PPTX 动作（`doctor`/`build`/`cycle`/`render`/`inspect`/`check`/`review_sheet`/`review_pack`/`patch`/`ocr`/`operations`/`page_*` 等；`cycle` 和 `review_sheet` 的紧凑 JPEG 会直接作为 MCP 图像返回）。多页或已有参考图转可编辑 PPTX 请**直接调用通用 `workflow_run`**（参数 `{"workflow":"pptx_editable","input":{"pages":[{"id":"P01","reference":"...","background":"...","inputs":["..."]}],"deliverable":"output/deck.pptx","instructions":"...","min_score":95}}`），默认启用高速 **Packed v2 单轮增量模式**（纯 Rust 自动完成 OCR/吸色/初稿渲染 + 单轮增量补丁 Maker + 独立 Reviewer/Arbitrator 门禁 + `page_assemble` 交付，每页仅 ~2–3 次模型调用；如需传统多轮工具循环可显式传 `"mode":"agentic"`，无需查找或调用旧版 `peer_publish`/`peer_gather`）。
 
 制作模型负责内容、设计、看图与修复；独立评审会话负责复核实际交付稿。工具负责文件、字体计算、实际渲染、测量和证据整理；工具成功或检查项全绿不等于视觉通过。普通文案、解释或只读检查不自动启动整稿重做。
 
