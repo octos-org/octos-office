@@ -40,6 +40,7 @@ mod repair_commands;
 mod repair_export;
 mod repair_gate;
 mod repair_text;
+pub mod restyle;
 pub mod review;
 pub mod review_routes;
 pub mod source_artwork;
@@ -48,6 +49,7 @@ mod source_detail_review;
 mod source_lines;
 pub mod spec;
 pub mod typography;
+pub mod vector_trace;
 pub mod visual_diff;
 pub mod visual_proof;
 
@@ -175,7 +177,7 @@ impl Context {
             },
             "help" => Ok(
                 json!({"version":env!("CARGO_PKG_VERSION"),"engine_revision":ENGINE_REV,
-                "actions":["review_sheet","source_lines","source_copy_review","operations","review_view","review_preview","doctor","page_gate","page_progress","page_assignments","page_dispatch","page_publish","page_review_submit","page_repair_decide","page_assemble","assembly_review_submit","evidence_assembled","build","cycle","render","inspect","review_pack","review_submit","check","qa_check","qa_help","fit","layout_search","layout_region","patch","split_text","represent_symbol","batch","commands","image_info","ocr","raster_overlap","compare","compare_cycle","crop","geometry","evidence_init","evidence_blocked","evidence_status"],"retired_actions":check::RETIRED,
+                "actions":["review_sheet","source_lines","source_copy_review","operations","review_view","review_preview","doctor","page_gate","page_progress","page_assignments","page_dispatch","page_publish","page_review_submit","page_repair_decide","page_assemble","assembly_review_submit","evidence_assembled","build","cycle","render","inspect","trace_vectors","extract_manuscript","restyle","review_pack","review_submit","check","qa_check","qa_help","fit","layout_search","layout_region","patch","split_text","represent_symbol","batch","commands","image_info","ocr","raster_overlap","compare","compare_cycle","crop","geometry","evidence_init","evidence_blocked","evidence_status"],"retired_actions":check::RETIRED,
                 "units":"spec geometry: canvas pixels; font: points; DeckCraft commands: points",
                 "quality_approved":false,"fit":fit::usage(),"layout_search":placement::usage(),"layout_region":region_layout::usage(),"workflow":"Fast enforced loop: (1) build complete spec in one shot -> (2) run `cycle` (auto-attaches compact [design|render] review-overview.jpg) -> (3) inspect all suspect regions in ONE `review_sheet` call (.jpg, normalized 0..1 boxes; standalone top-level `crop` is disabled) -> (4) batch all edits in one `patch`+`cycle` (or `operations`).","instructions":"Read the bundled pptx skill and rust-runtime reference for schemas."}),
             ),
@@ -201,6 +203,9 @@ impl Context {
             "page_repair_decide" => repair_gate::decide(self, &request),
             "render" => deck::render(self, &request),
             "inspect" => review::inspect(self, &request),
+            "trace_vectors" => vector_trace::trace_action(self, &request),
+            "extract_manuscript" => restyle::extract_manuscript(self, &request),
+            "restyle" => restyle::restyle(self, &request),
             "review_pack" => feedback::create(self, &request),
             "review_view" => operations::review_view(self, &request),
             "review_preview" => review::review_preview(self, &request),

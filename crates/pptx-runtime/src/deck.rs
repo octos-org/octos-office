@@ -30,7 +30,7 @@ pub(crate) fn open_bytes(path: &Path, bytes: &[u8]) -> Result<Presentation> {
     deckcraft_engine::fonts::install_embedded_fonts(&doc);
     Ok(doc)
 }
-fn alloc(doc: &mut Presentation) -> Result<u32> {
+pub(crate) fn alloc(doc: &mut Presentation) -> Result<u32> {
     doc.alloc_id()
         .ok_or_else(|| anyhow::anyhow!("document id capacity exhausted"))
 }
@@ -67,6 +67,51 @@ pub fn text_shape(doc: &mut Presentation, spec: &Spec, t: &Text) -> Result<Shape
         fill: Some(Fill::solid(ColorRef::rgb(color))),
         ..Default::default()
     };
+    if !t.runs.is_empty() {
+        let mut paras: Vec<model::text::Paragraph> = vec![model::text::Paragraph::default()];
+        for r in &t.runs {
+            let mut rprops = props.clone();
+            if let Some(rc) = &r.color {
+                let c = model::Rgba::from_hex(rc)
+                    .ok_or_else(|| anyhow::anyhow!("invalid run color"))?;
+                rprops.fill = Some(Fill::solid(ColorRef::rgb(c)));
+            }
+            if let Some(b) = r.bold {
+                rprops.bold = Some(b);
+            }
+            if let Some(i) = r.italic {
+                rprops.italic = Some(i);
+            }
+            if let Some(sz) = r.size_pt
+                && sz.is_finite()
+                && sz > 0.0
+                && sz <= 1000.0
+            {
+                rprops.size = Some(sz);
+            }
+            if let Some(f) = &r.font
+                && !f.trim().is_empty()
+            {
+                rprops.font = Some(f.clone());
+                rprops.font_ea = Some(f.clone());
+                rprops.font_cs = Some(f.clone());
+            }
+            let parts: Vec<&str> = r.text.split('\n').collect();
+            for (idx, part) in parts.iter().enumerate() {
+                if idx > 0 {
+                    paras.push(model::text::Paragraph::default());
+                }
+                if !part.is_empty() {
+                    paras
+                        .last_mut()
+                        .unwrap()
+                        .runs
+                        .push(model::text::Run::with(*part, rprops.clone()));
+                }
+            }
+        }
+        body.paragraphs = paras;
+    }
     for p in &mut body.paragraphs {
         p.props.align = Some(match s.align.as_str() {
             "center" => Align::Center,
@@ -101,8 +146,10 @@ pub fn text_shape(doc: &mut Presentation, spec: &Spec, t: &Text) -> Result<Shape
         p.props.space_after = Some(Spacing::Pts(s.space_after_pt));
         p.def_props = props.clone();
         p.end_props = props.clone();
-        for run in &mut p.runs {
-            run.props = props.clone();
+        if t.runs.is_empty() {
+            for run in &mut p.runs {
+                run.props = props.clone();
+            }
         }
     }
     Ok(Shape {
@@ -185,88 +232,122 @@ fn from_spec(ctx: &Context, spec: &Spec) -> Result<Presentation> {
         // The same artwork stack is retained in editable and derived-blank decks.
         // Authoring a local repair no longer requires post-build z-order surgery.
         let scale = spec.canvas.width_in * 72. / spec.canvas.width_px;
+        // Paint container shapes behind artwork layers, artwork layers in the middle,
+        // and smaller overlay shapes (e.g. badges/arrows/orbs sitting over a larger
+        // illustration) above artwork layers; explicit `z` overrides automatic layering.
+        let boxes_overlap = |a: [f64; 4], b: [f64; 4]| -> bool {
+            a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+        };
+        enum VisualRef<'a> {
+            Artwork(&'a crate::spec::ArtworkLayer),
+            Shape(&'a crate::spec::NativeShape),
+        }
+        let mut paint_order: Vec<(i32, usize, VisualRef<'_>)> =
+            Vec::with_capacity(p.artwork_layers.len() + p.native_shapes.len());
+        let mut seq = 0usize;
+        for shape in &p.native_shapes {
+            let z = shape.z.unwrap_or_else(|| {
+                let s_area = (shape.bounds[2] * shape.bounds[3]).max(1.0);
+                let sits_over_larger_artwork = p.artwork_layers.iter().any(|layer| {
+                    let l_area = layer.bounds[2] * layer.bounds[3];
+                    boxes_overlap(shape.bounds, layer.bounds) && l_area > s_area * 1.15
+                });
+                if sits_over_larger_artwork { 10 } else { -10 }
+            });
+            paint_order.push((z, seq, VisualRef::Shape(shape)));
+            seq += 1;
+        }
+        for layer in &p.artwork_layers {
+            let z = layer.z.unwrap_or(0);
+            paint_order.push((z, seq, VisualRef::Artwork(layer)));
+            seq += 1;
+        }
+        paint_order.sort_by_key(|(z, idx, _)| (*z, *idx));
+
         // All inherited regions normally come from one high-resolution reference.
         let mut reference_image = None;
-        for layer in &p.artwork_layers {
-            let bytes = if let Some(crop) = &layer.source_crop {
-                if reference_image.as_ref().map(|(binding, _)| *binding) != Some(&layer.image) {
-                    let image = crate::review::load_image(ctx, &ctx.verify(&layer.image)?)?;
-                    reference_image = Some((&layer.image, image));
-                }
-                let (_, image) = reference_image
-                    .as_ref()
-                    .context("missing bound artwork image")?;
-                crop.extract(image)?
-            } else {
-                ctx.read(ctx.verify(&layer.image)?)?
-            };
-            let format = image::guess_format(&bytes)?;
-            ensure!(
-                matches!(
-                    format,
-                    image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP
-                ),
-                "artwork layer must be PNG/JPEG/WebP"
-            );
-            let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
-                .with_guessed_format()?
-                .into_dimensions()?;
-            ensure!(
-                w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 64 * 1024 * 1024,
-                "artwork layer exceeds bounded image dimensions"
-            );
-            let media = doc
-                .add_media(
-                    &format!("{}-layer-{}", p.id, layer.id),
-                    format.to_mime_type(),
-                    bytes,
-                )
-                .ok_or_else(|| anyhow::anyhow!("media id exhausted"))?;
-            let [x, y, w, h] = layer.bounds.map(|v| v * scale);
-            let mut xfrm = Xfrm::new(x, y, w, h);
-            xfrm.rot = layer.rotation;
-            slide.shapes.push(Shape {
-                id: ShapeId(alloc(&mut doc)?),
-                name: format!("octos:artwork-layer:{}", layer.id),
-                xfrm: Some(xfrm),
-                kind: model::ShapeKind::Picture {
-                    fill: model::style::PictureFill {
-                        media,
+        for (_, _, item) in paint_order {
+            match item {
+                VisualRef::Artwork(layer) => {
+                    let bytes = if let Some(crop) = &layer.source_crop {
+                        if reference_image.as_ref().map(|(binding, _)| *binding)
+                            != Some(&layer.image)
+                        {
+                            let image = crate::review::load_image(ctx, &ctx.verify(&layer.image)?)?;
+                            reference_image = Some((&layer.image, image));
+                        }
+                        let (_, image) = reference_image
+                            .as_ref()
+                            .context("missing bound artwork image")?;
+                        crop.extract(image)?
+                    } else {
+                        ctx.read(ctx.verify(&layer.image)?)?
+                    };
+                    if let Some(vspec) = &layer.vectorize
+                        && vspec.is_enabled()
+                    {
+                        let decoded = image::load_from_memory(&bytes)
+                            .context("decode artwork for vectorcraft trace")?
+                            .to_rgba8();
+                        let (vw, vh) = decoded.dimensions();
+                        let traced = crate::vector_trace::trace_rgba_to_shapes(
+                            decoded.as_raw(),
+                            vw,
+                            vh,
+                            layer.bounds,
+                            &format!("vec_{}", layer.id),
+                            &vspec.options(),
+                            layer.z,
+                        )?;
+                        for vshape in &traced.shapes {
+                            add_native_shape(&mut doc, &mut slide, vshape, scale)?;
+                        }
+                        continue;
+                    }
+                    let format = image::guess_format(&bytes)?;
+                    ensure!(
+                        matches!(
+                            format,
+                            image::ImageFormat::Png
+                                | image::ImageFormat::Jpeg
+                                | image::ImageFormat::WebP
+                        ),
+                        "artwork layer must be PNG/JPEG/WebP"
+                    );
+                    let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                        .with_guessed_format()?
+                        .into_dimensions()?;
+                    ensure!(
+                        w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 64 * 1024 * 1024,
+                        "artwork layer exceeds bounded image dimensions"
+                    );
+                    let media = doc
+                        .add_media(
+                            &format!("{}-layer-{}", p.id, layer.id),
+                            format.to_mime_type(),
+                            bytes,
+                        )
+                        .ok_or_else(|| anyhow::anyhow!("media id exhausted"))?;
+                    let [x, y, w, h] = layer.bounds.map(|v| v * scale);
+                    let mut xfrm = Xfrm::new(x, y, w, h);
+                    xfrm.rot = layer.rotation;
+                    slide.shapes.push(Shape {
+                        id: ShapeId(alloc(&mut doc)?),
+                        name: format!("octos:artwork-layer:{}", layer.id),
+                        xfrm: Some(xfrm),
+                        kind: model::ShapeKind::Picture {
+                            fill: model::style::PictureFill {
+                                media,
+                                ..Default::default()
+                            },
+                        },
                         ..Default::default()
-                    },
-                },
-                ..Default::default()
-            });
-        }
-        for shape in &p.native_shapes {
-            let [x, y, w, h] = shape.bounds.map(|coordinate| coordinate * scale);
-            let mut xfrm = Xfrm::new(x, y, w, h);
-            xfrm.rot = shape.rotation;
-            let color =
-                model::Rgba::from_hex(&shape.color).context("invalid native shape color")?;
-            let line = if let Some(bc) = &shape.border_color {
-                let bcolor =
-                    model::Rgba::from_hex(bc).context("invalid native shape border_color")?;
-                model::Line {
-                    fill: Some(Fill::solid(ColorRef::rgb(bcolor))),
-                    width: Some(shape.border_pt.unwrap_or(1.0)),
-                    ..Default::default()
+                    });
                 }
-            } else {
-                model::Line {
-                    fill: Some(Fill::None),
-                    ..Default::default()
+                VisualRef::Shape(shape) => {
+                    add_native_shape(&mut doc, &mut slide, shape, scale)?;
                 }
-            };
-            slide.shapes.push(Shape {
-                id: ShapeId(alloc(&mut doc)?),
-                name: format!("octos:shape:{}", shape.id),
-                xfrm: Some(xfrm),
-                geom: model::Geom::preset(&shape.preset),
-                fill: Some(Fill::solid(ColorRef::rgb(color))),
-                line: Some(line),
-                ..Default::default()
-            });
+            }
         }
         for t in &p.texts {
             slide.shapes.push(text_shape(&mut doc, spec, t)?);
@@ -277,6 +358,85 @@ fn from_spec(ctx: &Context, spec: &Spec) -> Result<Presentation> {
         doc.slides.push(Arc::new(slide));
     }
     Ok(doc)
+}
+
+pub(crate) fn add_native_shape(
+    doc: &mut Presentation,
+    slide: &mut Slide,
+    shape: &crate::spec::NativeShape,
+    scale: f64,
+) -> Result<()> {
+    let [x, y, w, h] = shape.bounds.map(|coordinate| coordinate * scale);
+    let mut xfrm = Xfrm::new(x, y, w, h);
+    xfrm.rot = shape.rotation;
+    let is_no_fill = matches!(
+        shape.color.trim().to_ascii_lowercase().as_str(),
+        "" | "none" | "transparent"
+    );
+    let fill = if is_no_fill {
+        Fill::None
+    } else {
+        let color = model::Rgba::from_hex(&shape.color).context("invalid native shape color")?;
+        Fill::solid(ColorRef::rgb(color))
+    };
+    let line = if let Some(bc) = &shape.border_color {
+        let bcolor = model::Rgba::from_hex(bc).context("invalid native shape border_color")?;
+        model::Line {
+            fill: Some(Fill::solid(ColorRef::rgb(bcolor))),
+            width: Some(shape.border_pt.unwrap_or(1.0)),
+            dash: shape
+                .dash
+                .as_ref()
+                .map(|name| model::style::Dash::Preset { name: name.clone() }),
+            head: shape.head_end.as_ref().map(|kind| model::style::LineEnd {
+                kind: kind.clone(),
+                w: "med".into(),
+                len: "med".into(),
+            }),
+            tail: shape.tail_end.as_ref().map(|kind| model::style::LineEnd {
+                kind: kind.clone(),
+                w: "med".into(),
+                len: "med".into(),
+            }),
+            ..Default::default()
+        }
+    } else {
+        model::Line {
+            fill: Some(Fill::None),
+            ..Default::default()
+        }
+    };
+    let geom = if let Some(path_d) = &shape.path {
+        model::Geom::Custom {
+            paths: vec![model::CustomPath {
+                w: shape.bounds[2].max(1.0),
+                h: shape.bounds[3].max(1.0),
+                d: path_d.clone(),
+                stroke: shape.border_color.is_some(),
+                ..Default::default()
+            }],
+        }
+    } else if shape.preset == "roundRect" {
+        let r_pt = shape.corner_radius_pt.unwrap_or(8.0);
+        let min_side = w.min(h).max(1.0);
+        let adj = ((r_pt / min_side) * 100_000.0).clamp(2_500.0, 22_000.0);
+        model::Geom::Preset {
+            name: "roundRect".into(),
+            adj: vec![adj],
+        }
+    } else {
+        model::Geom::preset(&shape.preset)
+    };
+    slide.shapes.push(Shape {
+        id: ShapeId(alloc(doc)?),
+        name: format!("octos:shape:{}", shape.id),
+        xfrm: Some(xfrm),
+        geom,
+        fill: Some(fill),
+        line: Some(line),
+        ..Default::default()
+    });
+    Ok(())
 }
 pub fn blank(doc: &Presentation) -> Presentation {
     let mut b = doc.clone();

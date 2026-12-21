@@ -149,6 +149,7 @@ pub fn expand(page: &mut Page, list: BulletList) -> Result<()> {
                 copy_id: None,
                 copy_range: None,
                 format: None,
+                runs: Vec::new(),
             };
             append_line(&mut item, page, text)?;
             current = Some(item);
