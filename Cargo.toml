@@ -38,4 +38,4 @@ zip = { version = "9.2.2", default-features = false, features = ["deflate"] }
 unsafe_code = "forbid"
 
 [patch.crates-io]
-krilla = { git = "https://github.com/storytold/craft-libs", rev = "c5a1cbfb5f9049f9270955caffb5bee5997aebf7", version = "=0.8.2" }
+krilla = { git = "https://github.com/storytold/craft-libs", rev = "c7f3ca30aba60683533097983e3a3a18eace6348", version = "=0.8.2" }

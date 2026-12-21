@@ -86,6 +86,10 @@ pub struct NativeShape {
     #[serde(rename = "box")]
     pub bounds: [f64; 4],
     pub color: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_pt: Option<f64>,
     #[serde(default)]
     pub rotation: f64,
 }
@@ -240,7 +244,21 @@ impl Spec {
                     "duplicate or empty native shape ID"
                 );
                 ensure!(
-                    matches!(shape.preset.as_str(), "rect" | "roundRect" | "ellipse"),
+                    matches!(
+                        shape.preset.as_str(),
+                        "rect"
+                            | "roundRect"
+                            | "ellipse"
+                            | "rightArrow"
+                            | "leftArrow"
+                            | "downArrow"
+                            | "upArrow"
+                            | "triangle"
+                            | "chevron"
+                            | "line"
+                            | "donut"
+                            | "diamond"
+                    ),
                     "unsupported native shape preset"
                 );
                 geometry::rect(&json!(shape.bounds))?;
@@ -252,6 +270,19 @@ impl Spec {
                         && shape.rotation.abs() < 360.,
                     "invalid native shape color or angle"
                 );
+                if let Some(bc) = &shape.border_color {
+                    let bhex = bc.trim_start_matches('#');
+                    ensure!(
+                        bhex.len() == 6 && bhex.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "invalid native shape border_color"
+                    );
+                }
+                if let Some(bpt) = shape.border_pt {
+                    ensure!(
+                        bpt.is_finite() && bpt > 0.0 && bpt <= 32.0,
+                        "invalid native shape border_pt"
+                    );
+                }
             }
             let canvas = geometry::frame([0., 0., self.canvas.width_px, self.canvas.height_px], 0.);
             for layer in &p.artwork_layers {

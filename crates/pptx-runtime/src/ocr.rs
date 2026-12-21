@@ -1,16 +1,39 @@
 //! OCR supplies measured candidates, never authoritative copy or design approval.
 use crate::{Context, fs::digest, string};
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
+use base64::Engine as _;
 use serde_json::{Value, json};
+use std::time::Duration;
+
+fn remote_ocr_url() -> Option<String> {
+    std::env::var("OCTOS_OCR_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn remote_ocr_api_key() -> Option<String> {
+    std::env::var("OCTOS_OCR_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
 
 pub fn capabilities() -> Value {
-    json!({"available":cfg!(target_os="macos"),"backend":if cfg!(target_os="macos") {"apple_vision"} else {"unavailable"},"python_required":false})
+    if remote_ocr_url().is_some() {
+        json!({"available":true,"backend":"remote_paddleocr","python_required":false})
+    } else if cfg!(target_os = "macos") {
+        json!({"available":true,"backend":"apple_vision","python_required":false})
+    } else {
+        json!({"available":false,"backend":"unavailable","python_required":false})
+    }
 }
 
 pub fn recognize(ctx: &Context, req: &Value) -> Result<Value> {
+    let remote_url = remote_ocr_url();
     ensure!(
-        cfg!(target_os = "macos"),
-        "native OCR currently requires macOS Vision; use an external OCR backend on this host"
+        remote_url.is_some() || cfg!(target_os = "macos"),
+        "no OCR backend configured; set OCTOS_OCR_URL (and optional OCTOS_OCR_API_KEY) for remote PaddleOCR, or run on macOS for Apple Vision"
     );
     let input = string(req, "input")?;
     let bytes = ctx.read(input)?;
@@ -28,16 +51,28 @@ pub fn recognize(ctx: &Context, req: &Value) -> Result<Value> {
         languages.len() <= 16 && languages.iter().all(|s| !s.is_empty() && s.len() <= 64),
         "invalid OCR languages"
     );
-    // Re-encode a private snapshot. Vision and the returned coordinates both
-    // refer to these raw pixels (no EXIF rotation or mutable-path race).
+    // Re-encode a private snapshot so coordinates refer to raw unrotated pixels.
     let temp = tempfile::tempdir()?;
     let png = temp.path().join("pixels.png");
     image::load_from_memory(&bytes)?.save(&png)?;
-    #[cfg(target_os = "macos")]
-    let detections = macos::recognize(&png, width, height, &languages)?;
-    #[cfg(not(target_os = "macos"))]
-    let detections: Vec<Value> = Vec::new();
-    let result = json!({"schema_version":1,"backend":"apple_vision","quality_approved":false,
+    let (backend, detections) = if let Some(url) = remote_url {
+        let png_bytes = std::fs::read(&png)?;
+        let dets = remote_paddleocr(
+            &url,
+            remote_ocr_api_key().as_deref(),
+            &png_bytes,
+            width,
+            height,
+        )?;
+        ("remote_paddleocr", dets)
+    } else {
+        #[cfg(target_os = "macos")]
+        let dets = macos::recognize(&png, width, height, &languages)?;
+        #[cfg(not(target_os = "macos"))]
+        let dets: Vec<Value> = Vec::new();
+        ("apple_vision", dets)
+    };
+    let result = json!({"schema_version":1,"backend":backend,"quality_approved":false,
         "image":{"path":ctx.path(input)?.strip_prefix(&ctx.root)?.to_string_lossy(),"sha256":digest(&bytes),"width_px":width,"height_px":height},
         "coordinate_space":{"origin":"top_left","units":"pixels","x_axis":"right","y_axis":"down","quad_order":"TL,TR,BR,BL"},
         "languages":languages,"detections":detections,
@@ -46,6 +81,122 @@ pub fn recognize(ctx: &Context, req: &Value) -> Result<Value> {
         ctx.write_json(out, &result)?;
     }
     Ok(result)
+}
+
+fn remote_paddleocr(
+    url: &str,
+    api_key: Option<&str>,
+    png_bytes: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<Vec<Value>> {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+    let body = serde_json::to_string(&json!({
+        "image_base64": format!("data:image/png;base64,{b64}")
+    }))?;
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
+        .build();
+    let agent: ureq::Agent = config.into();
+    let mut req = agent.post(url).header("Content-Type", "application/json");
+    if let Some(key) = api_key {
+        req = req.header("Authorization", &format!("Bearer {key}"));
+    }
+    let mut resp = req
+        .send(body.as_str())
+        .with_context(|| format!("remote OCR POST `{url}` failed"))?;
+    let raw = resp
+        .body_mut()
+        .read_to_string()
+        .context("read remote OCR response body")?;
+    let parsed: Value = serde_json::from_str(&raw).context("parse remote OCR response JSON")?;
+    if parsed.get("ok").and_then(Value::as_bool) == Some(false) {
+        bail!("remote OCR returned ok=false: {raw}");
+    }
+    let res_w = parsed["width"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(f64::from(width));
+    let res_h = parsed["height"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(f64::from(height));
+    let sx = f64::from(width) / res_w;
+    let sy = f64::from(height) / res_h;
+
+    let items = parsed["lines"]
+        .as_array()
+        .or_else(|| parsed["detections"].as_array())
+        .ok_or_else(|| anyhow::anyhow!("remote OCR JSON missing `lines` array"))?;
+    let mut found = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(text) = item["text"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let conf = item["rec_score"]
+            .as_f64()
+            .or_else(|| item["confidence"].as_f64())
+            .or_else(|| item["det_score"].as_f64())
+            .unwrap_or(1.0);
+        if let Some(quad_arr) = item["quad"].as_array().filter(|q| q.len() == 4) {
+            let mut quad = [[0.0f64; 2]; 4];
+            let mut ok = true;
+            for (i, pt) in quad_arr.iter().enumerate() {
+                let Some(arr) = pt.as_array().filter(|p| p.len() >= 2) else {
+                    ok = false;
+                    break;
+                };
+                let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) else {
+                    ok = false;
+                    break;
+                };
+                if !x.is_finite() || !y.is_finite() {
+                    ok = false;
+                    break;
+                }
+                quad[i] = [x * sx, y * sy];
+            }
+            if !ok {
+                continue;
+            }
+            let minx = quad.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+            let miny = quad.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+            let maxx = quad.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+            let maxy = quad.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+            if maxx <= minx || maxy <= miny {
+                continue;
+            }
+            found.push(json!({
+                "text": text,
+                "confidence": conf,
+                "box": [minx, miny, maxx - minx, maxy - miny],
+                "quad": quad,
+                "geometry_source": "remote_paddleocr"
+            }));
+        } else if let Some(b) = item["box"].as_array().filter(|a| a.len() == 4) {
+            let (Some(x), Some(y), Some(w), Some(h)) =
+                (b[0].as_f64(), b[1].as_f64(), b[2].as_f64(), b[3].as_f64())
+            else {
+                continue;
+            };
+            if ![x, y, w, h].iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 {
+                continue;
+            }
+            let (bx, by, bw, bh) = (x * sx, y * sy, w * sx, h * sy);
+            found.push(json!({
+                "text": text,
+                "confidence": conf,
+                "box": [bx, by, bw, bh],
+                "quad": [[bx, by], [bx + bw, by], [bx + bw, by + bh], [bx, by + bh]],
+                "geometry_source": "remote_paddleocr"
+            }));
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(target_os = "macos")]
