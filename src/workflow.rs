@@ -12,19 +12,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{pptx_bridge, pptx_packed};
+use crate::{pptx_bridge, pptx_direct, pptx_packed, pptx_restyle};
 
 const META_PATH: &str = ".octos/office-workflow-meta.json";
 const PEER_BATCH_PATH: &str = ".octos/pptx-peer-batch.json";
 const DEFAULT_MAX_ROUNDS: u32 = 16;
+const DIRECT_MAX_ROUNDS: u32 = 6;
 const DEFAULT_MAX_CALLS_PER_TURN: u32 = 80;
+const MODE_DIRECT: &str = "direct";
 const MODE_PACKED: &str = "packed";
 const MODE_AGENTIC: &str = "agentic";
 
 pub fn workflow_driver_definition() -> Value {
     json!({
         "name": "workflow_driver",
-        "description": "Generic multi-role workflow driver for octos-office. Supports workflow=\"pptx_editable\" for verified Maker/Reviewer/Arbitrator editable PPTX production. Driven by octos-harness `workflow_run` via op=prepare|next|finalize.",
+        "description": "Generic multi-role workflow driver for octos-office. Supports workflow=\"pptx_editable\" (raw-image or paired-background to editable PPTX) and workflow=\"pptx_restyle\" (lossless DeckCraft + VectorCraft restyling of an existing .pptx preserving exact text runs and speaker notes). Driven by octos-harness `workflow_run` via op=prepare|next|finalize.",
         "inputSchema": {
             "type": "object",
             "required": ["op", "workflow"],
@@ -36,7 +38,7 @@ pub fn workflow_driver_definition() -> Value {
                 },
                 "workflow": {
                     "type": "string",
-                    "enum": ["pptx_editable"],
+                    "enum": ["pptx_editable", "pptx_restyle"],
                     "description": "Domain workflow type."
                 },
                 "workflow_id": {
@@ -82,18 +84,40 @@ struct PptxPrepareInput {
     min_score: Option<u8>,
     #[serde(default)]
     require_final_review: bool,
-    /// Execution mode: `"packed"` (default, fast single-turn multimodal packets
-    /// with pure-Rust build/render/QA execution) or `"agentic"` (multi-turn tool loop).
+    /// Execution mode: `"direct"` (default, fast Codex-style single-owner
+    /// DeckCraft builder with pixel coordinate ruler + 2–3 turn visual self-polish),
+    /// `"packed"` (3-role Maker/Reviewer/Arbitrator gate), or `"agentic"`.
     #[serde(default)]
     mode: Option<String>,
+    /// Optional model reasoning effort override (`"off"`, `"low"`, `"medium"`, `"high"`).
+    /// Defaults to `"low"` in `direct` mode (2-turn build+polish with bounded output budget).
+    #[serde(default)]
+    effort: Option<String>,
 }
 
 fn default_mode() -> String {
-    MODE_PACKED.to_string()
+    MODE_DIRECT.to_string()
+}
+
+fn default_effort() -> String {
+    "low".to_string()
 }
 
 fn default_min_score() -> u8 {
     95
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RestylePrepareInput {
+    source: String,
+    deliverable: String,
+    #[serde(default)]
+    pages: Vec<pptx_restyle::RestylePageInput>,
+    #[serde(default)]
+    instructions: String,
+    #[serde(default)]
+    effort: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -102,12 +126,16 @@ struct WorkflowMeta {
     workflow_id: String,
     coordinator: String,
     deliverable: String,
+    #[serde(default)]
+    source: Option<String>,
     require_final_review: bool,
     tool_prefix: String,
     pages: Vec<String>,
     final_reviewer: String,
     #[serde(default = "default_mode")]
     mode: String,
+    #[serde(default = "default_effort")]
+    effort: String,
     #[serde(default)]
     instructions: String,
     #[serde(default = "default_min_score")]
@@ -144,7 +172,13 @@ fn dispatch(workspace: &Path, args: Value) -> Result<Value> {
             "finalize" => pptx_finalize(workspace, &args),
             other => bail!("unsupported workflow_driver op `{other}`"),
         },
-        other => bail!("unsupported workflow `{other}`; supported: pptx_editable"),
+        "pptx_restyle" => match op {
+            "prepare" => restyle_prepare(workspace, &args),
+            "next" => restyle_next(workspace, &args),
+            "finalize" => restyle_finalize(workspace, &args),
+            other => bail!("unsupported workflow_driver op `{other}`"),
+        },
+        other => bail!("unsupported workflow `{other}`; supported: pptx_editable, pptx_restyle"),
     }
 }
 
@@ -242,10 +276,18 @@ fn pptx_prepare(workspace: &Path, args: &Value) -> Result<Value> {
     let short = &run[..16];
 
     let mode = match req.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        None | Some(MODE_PACKED) => MODE_PACKED.to_string(),
+        None | Some(MODE_DIRECT) => MODE_DIRECT.to_string(),
+        Some(MODE_PACKED) => MODE_PACKED.to_string(),
         Some(MODE_AGENTIC) => MODE_AGENTIC.to_string(),
-        Some(other) => bail!("unsupported mode `{other}`; supported: packed, agentic"),
+        Some(other) => bail!("unsupported mode `{other}`; supported: direct, packed, agentic"),
     };
+    let effort = req
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| matches!(*s, "off" | "low" | "medium" | "high" | "max"))
+        .map(str::to_string)
+        .unwrap_or_else(default_effort);
     let min_score = req.min_score.unwrap_or(95);
 
     let mut rows = Vec::with_capacity(req.pages.len());
@@ -349,6 +391,55 @@ fn pptx_prepare(workspace: &Path, args: &Value) -> Result<Value> {
         prepare_req["arbiter_agent"] = json!(format!("session:wf-{short}-{page_id}-arbiter"));
     }
 
+    if mode == MODE_DIRECT {
+        let prep_specs: Vec<pptx_direct::DirectPrepareSpec<'_>> = req
+            .pages
+            .iter()
+            .zip(page_hashes.iter())
+            .map(
+                |(page, (ref_sha, bg_pair))| pptx_direct::DirectPrepareSpec {
+                    id: &page.id,
+                    reference: &page.reference,
+                    ref_sha256: ref_sha,
+                    background: bg_pair.as_ref().map(|(p, s)| (p.as_str(), s.as_str())),
+                    inputs: &page.inputs,
+                },
+            )
+            .collect();
+        pptx_direct::prepare_pages(&canon_root, short, &coordinator, &prep_specs)?;
+
+        let meta = WorkflowMeta {
+            workflow: "pptx_editable".into(),
+            workflow_id: run.clone(),
+            coordinator,
+            deliverable: req.deliverable.clone(),
+            source: None,
+            require_final_review: false,
+            tool_prefix,
+            pages: page_ids.clone(),
+            final_reviewer: first_reviewer,
+            mode: mode.clone(),
+            effort,
+            instructions: req.instructions,
+            min_score,
+        };
+        let meta_full = canon_root.join(META_PATH);
+        if let Some(parent) = meta_full.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&meta_full, serde_json::to_vec_pretty(&meta)?)?;
+
+        return Ok(json!({
+            "workflow_id": run,
+            "status": "ready",
+            "mode": mode,
+            "deliverable": req.deliverable,
+            "items": page_ids,
+            "max_rounds": DIRECT_MAX_ROUNDS,
+            "max_calls_per_turn": 1
+        }));
+    }
+
     let prepared = pptx_bridge::run_pptx_tool(workspace, prepare_req, Some(&coordinator))?;
     if prepared["tool_success"] == false {
         bail!("page_workflow_prepare failed: {prepared}");
@@ -375,11 +466,13 @@ fn pptx_prepare(workspace: &Path, args: &Value) -> Result<Value> {
         workflow_id: run.clone(),
         coordinator,
         deliverable: req.deliverable.clone(),
+        source: None,
         require_final_review: req.require_final_review,
         tool_prefix,
         pages: page_ids.clone(),
         final_reviewer: first_reviewer,
         mode: mode.clone(),
+        effort,
         instructions: req.instructions,
         min_score,
     };
@@ -395,8 +488,8 @@ fn pptx_prepare(workspace: &Path, args: &Value) -> Result<Value> {
         "mode": mode,
         "deliverable": req.deliverable,
         "items": page_ids,
-        "max_rounds": DEFAULT_MAX_ROUNDS,
-        "max_calls_per_turn": if mode == MODE_PACKED { 1 } else { DEFAULT_MAX_CALLS_PER_TURN }
+        "max_rounds": if mode == MODE_DIRECT { DIRECT_MAX_ROUNDS } else { DEFAULT_MAX_ROUNDS },
+        "max_calls_per_turn": if mode == MODE_PACKED || mode == MODE_DIRECT { 1 } else { DEFAULT_MAX_CALLS_PER_TURN }
     }))
 }
 
@@ -410,12 +503,24 @@ fn load_meta(workspace: &Path) -> Result<WorkflowMeta> {
 fn pptx_next(workspace: &Path, args: &Value) -> Result<Value> {
     let meta = load_meta(workspace)?;
     let coordinator = resolve_coordinator(args).unwrap_or_else(|_| meta.coordinator.clone());
+    let short_id = &meta.workflow_id[..meta.workflow_id.len().min(16)];
+
+    if meta.mode == MODE_DIRECT {
+        return pptx_direct::step_direct(
+            workspace,
+            short_id,
+            &coordinator,
+            &meta.pages,
+            &meta.instructions,
+            &meta.effort,
+        );
+    }
+
     let tool_prefix = args
         .get("tool_prefix")
         .and_then(Value::as_str)
         .unwrap_or(&meta.tool_prefix);
     let pptx_tool_name = format!("{tool_prefix}pptx_tool");
-    let short_id = &meta.workflow_id[..meta.workflow_id.len().min(16)];
 
     let mut assignments = pptx_bridge::run_pptx_tool(
         workspace,
@@ -600,6 +705,17 @@ fn pptx_finalize(workspace: &Path, args: &Value) -> Result<Value> {
     let meta = load_meta(workspace)?;
     let coordinator = resolve_coordinator(args).unwrap_or_else(|_| meta.coordinator.clone());
 
+    if meta.mode == MODE_DIRECT {
+        let short_id = &meta.workflow_id[..meta.workflow_id.len().min(16)];
+        return pptx_direct::finalize_direct(
+            workspace,
+            short_id,
+            &coordinator,
+            &meta.pages,
+            &meta.deliverable,
+        );
+    }
+
     let assembled = pptx_bridge::run_pptx_tool(
         workspace,
         json!({ "action": "page_assemble", "output": meta.deliverable }),
@@ -664,6 +780,132 @@ fn pptx_finalize(workspace: &Path, args: &Value) -> Result<Value> {
         "evidence": evidence,
         "summary": gate
     }))
+}
+
+fn restyle_prepare(workspace: &Path, args: &Value) -> Result<Value> {
+    let coordinator = resolve_coordinator(args)?;
+    let tool_prefix = args
+        .get("tool_prefix")
+        .and_then(Value::as_str)
+        .unwrap_or("mcp__office__")
+        .to_string();
+    let raw_input = args
+        .get("input")
+        .cloned()
+        .ok_or_else(|| eyre!("op=prepare requires `input` object"))?;
+    let req: RestylePrepareInput =
+        serde_json::from_value(raw_input).wrap_err("invalid pptx_restyle prepare input")?;
+
+    if !is_safe_relative(&req.source) || !req.source.to_ascii_lowercase().ends_with(".pptx") {
+        bail!("source must be a workspace-relative .pptx path");
+    }
+    if !is_safe_relative(&req.deliverable)
+        || Path::new(&req.deliverable).starts_with(".octos")
+        || !req.deliverable.to_ascii_lowercase().ends_with(".pptx")
+        || req.deliverable == req.source
+    {
+        bail!(
+            "deliverable must be a workspace-relative .pptx path outside .octos and distinct from source"
+        );
+    }
+    let canon_root = workspace
+        .canonicalize()
+        .wrap_err("canonicalize workspace")?;
+    let _ = hash_workspace_file(&canon_root, &req.source)?;
+    for p in &req.pages {
+        if let Some(r) = &p.reference {
+            let _ = hash_workspace_file(&canon_root, r)?;
+        }
+        if let Some(bg) = &p.background {
+            let _ = hash_workspace_file(&canon_root, bg)?;
+        }
+    }
+
+    let run = sha256_hex(
+        serde_json::to_vec(&json!([
+            "pptx_restyle",
+            &coordinator,
+            canon_root.to_string_lossy(),
+            &req.source,
+            &req.deliverable
+        ]))?
+        .as_slice(),
+    );
+    let short = &run[..16];
+    let effort = req
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| matches!(*s, "off" | "low" | "medium" | "high" | "max"))
+        .map(str::to_string)
+        .unwrap_or_else(default_effort);
+
+    let page_ids =
+        pptx_restyle::prepare_restyle(&canon_root, short, &coordinator, &req.source, &req.pages)?;
+
+    let meta = WorkflowMeta {
+        workflow: "pptx_restyle".into(),
+        workflow_id: run.clone(),
+        coordinator,
+        deliverable: req.deliverable.clone(),
+        source: Some(req.source.clone()),
+        require_final_review: false,
+        tool_prefix,
+        pages: page_ids.clone(),
+        final_reviewer: String::new(),
+        mode: MODE_DIRECT.into(),
+        effort,
+        instructions: req.instructions,
+        min_score: default_min_score(),
+    };
+    let meta_full = canon_root.join(META_PATH);
+    if let Some(parent) = meta_full.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&meta_full, serde_json::to_vec_pretty(&meta)?)?;
+
+    Ok(json!({
+        "workflow_id": run,
+        "status": "ready",
+        "workflow": "pptx_restyle",
+        "source": req.source,
+        "deliverable": req.deliverable,
+        "items": page_ids,
+        "max_rounds": DIRECT_MAX_ROUNDS,
+        "max_calls_per_turn": 1
+    }))
+}
+
+fn restyle_next(workspace: &Path, args: &Value) -> Result<Value> {
+    let meta = load_meta(workspace)?;
+    let coordinator = resolve_coordinator(args).unwrap_or_else(|_| meta.coordinator.clone());
+    let short_id = &meta.workflow_id[..meta.workflow_id.len().min(16)];
+    pptx_restyle::step_restyle(
+        workspace,
+        short_id,
+        &coordinator,
+        &meta.pages,
+        &meta.instructions,
+        &meta.effort,
+    )
+}
+
+fn restyle_finalize(workspace: &Path, args: &Value) -> Result<Value> {
+    let meta = load_meta(workspace)?;
+    let coordinator = resolve_coordinator(args).unwrap_or_else(|_| meta.coordinator.clone());
+    let short_id = &meta.workflow_id[..meta.workflow_id.len().min(16)];
+    let source = meta
+        .source
+        .as_deref()
+        .ok_or_else(|| eyre!("restyle metadata missing source path"))?;
+    pptx_restyle::finalize_restyle(
+        workspace,
+        short_id,
+        &coordinator,
+        source,
+        &meta.pages,
+        &meta.deliverable,
+    )
 }
 
 #[cfg(test)]
@@ -768,13 +1010,14 @@ mod tests {
             serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap()
         };
 
-        // 1. Prepare (default mode = packed)
+        // 1. Prepare (explicit packed mode)
         let prep = call_driver(json!({
             "op": "prepare",
             "workflow": "pptx_editable",
             "coordinator": "session:test-coord",
             "tool_prefix": "mcp__office__",
             "input": {
+                "mode": "packed",
                 "pages": [{
                     "id": "P01",
                     "reference": "ref.png",
@@ -963,6 +1206,270 @@ mod tests {
         assert_eq!(fin["status"], "assembled");
         assert!(dir.join("out/deck.pptx").is_file());
         assert!(dir.join("out/deck-rendered/slide-001.png").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pptx_workflow_driver_direct_mode_builds_polishes_and_assembles_raw_image_slide() {
+        let dir =
+            std::env::temp_dir().join(format!("octos-office-wf-direct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        RgbImage::from_pixel(640, 360, Rgb([248, 246, 241]))
+            .save(dir.join("raw.png"))
+            .unwrap();
+
+        let call_driver = |payload: Value| -> Value {
+            let res = call_workflow_driver(&dir, payload);
+            assert_eq!(res["isError"], false, "driver error: {res}");
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // 1. Prepare default mode (= direct, 2 slides: 1 with artwork + 1 pure vector without artwork)
+        let prep = call_driver(json!({
+            "op": "prepare",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "input": {
+                "pages": [
+                    { "id": "P01", "reference": "raw.png" },
+                    { "id": "P02", "reference": "raw.png" }
+                ],
+                "deliverable": "out/direct-deck.pptx",
+                "instructions": "Raw image to editable PPTX."
+            }
+        }));
+        assert_eq!(prep["mode"], "direct");
+        let wf_id = prep["workflow_id"].as_str().unwrap().to_string();
+
+        // 2. Turn 1: build jobs for both pages
+        let n1 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        assert_eq!(n1["done"], false);
+        assert_eq!(n1["jobs"].as_array().unwrap().len(), 2);
+        let j1 = &n1["jobs"][0];
+        let j1_p2 = &n1["jobs"][1];
+        assert_eq!(j1["phase"], "build");
+        assert_eq!(j1["role"], "author");
+        let out1 = j1["output_path"].as_str().unwrap();
+        let out1_p2 = j1_p2["output_path"].as_str().unwrap();
+
+        // Write expressive Turn-1 reply for P01 (runs + custom Bézier path + roundRect + artwork)
+        std::fs::write(
+            dir.join(out1),
+            serde_json::to_string(&json!({
+                "texts": [{
+                    "id": "t01",
+                    "box": [40, 40, 500, 60],
+                    "size_pt": 24,
+                    "bold": true,
+                    "runs": [
+                        { "text": "AAIF", "color": "C49732" },
+                        { "text": " vs ", "color": "1A1A1A" },
+                        { "text": "OAOSF", "color": "C49732" }
+                    ]
+                }],
+                "shapes": [
+                    { "id": "card1", "preset": "roundRect", "box": [40, 120, 260, 180], "color": "FFFFFF", "border_color": "C49732", "border_pt": 1.5 },
+                    { "id": "wire1", "box": [300, 180, 120, 40], "color": "none", "border_color": "C49732", "border_pt": 1.5, "path": "M 0 0 L 80 0 L 120 40", "tail_end": "triangle" }
+                ],
+                "artwork": [
+                    { "id": "art1", "box": [430, 120, 160, 160], "source_crop": [430, 120, 160, 160], "basis": "right graphic" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // Write pure-vector Turn-1 reply for P02 (ZERO artwork_layers -> tests null-key regression!)
+        std::fs::write(
+            dir.join(out1_p2),
+            serde_json::to_string(&json!({
+                "texts": [{
+                    "id": "t01",
+                    "text": "Pure Vector Table",
+                    "box": [40, 40, 500, 60],
+                    "size_pt": 24,
+                    "bold": true
+                }],
+                "shapes": [
+                    { "id": "hdr1", "preset": "rect", "box": [40, 120, 560, 48], "color": "C49732" }
+                ],
+                "artwork": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 3. Turn 2: polish jobs with [ref-ruler, render, blank]
+        let n2 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        assert_eq!(n2["done"], false);
+        for j in n2["jobs"].as_array().unwrap() {
+            assert_eq!(j["phase"], "polish");
+            assert_eq!(j["attachments"].as_array().unwrap().len(), 3);
+            std::fs::write(
+                dir.join(j["output_path"].as_str().unwrap()),
+                r#"{"done":true}"#,
+            )
+            .unwrap();
+        }
+        let n3 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        assert_eq!(n3["done"], true);
+
+        // 4. Finalize -> pure-Rust DeckCraft multi-slide assembly (with & without artwork_layers)
+        let fin = call_driver(json!({
+            "op": "finalize",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        assert_eq!(fin["status"], "assembled");
+        assert_eq!(fin["mode"], "direct");
+        assert_eq!(fin["slide_count"], 2);
+        assert!(dir.join("out/direct-deck.pptx").is_file());
+        assert!(dir.join("out/direct-deck-rendered/slide-001.png").is_file());
+        assert!(dir.join("out/direct-deck-rendered/slide-002.png").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pptx_workflow_driver_restyle_preserves_text_and_speaker_notes() {
+        let dir =
+            std::env::temp_dir().join(format!("octos-office-wf-restyle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build a 1-slide source PPTX with a title, body, and speaker notes via DeckCraft.
+        RgbImage::from_pixel(640, 360, Rgb([250, 250, 250]))
+            .save(dir.join("bg.png"))
+            .unwrap();
+        let src_spec = json!({
+            "schema_version": 1,
+            "canvas": { "width_px": 640, "height_px": 360, "width_in": 10, "height_in": 5.625 },
+            "styles": { "h1": { "font": "Noto Sans SC", "size_pt": 24, "color": "111111", "bold": true } },
+            "pages": [{
+                "id": "S01",
+                "background": "bg.png",
+                "copy": { "t1": "Original Headline" },
+                "notes": "Keep these exact speaker notes!",
+                "texts": [{ "id": "t1", "text": "Original Headline", "style": "h1", "box": [40, 40, 400, 60] }]
+            }]
+        });
+        std::fs::write(
+            dir.join("src-spec.json"),
+            serde_json::to_vec(&src_spec).unwrap(),
+        )
+        .unwrap();
+        let built = crate::pptx_bridge::run_pptx_tool(
+            &dir,
+            json!({ "action": "build", "spec": "src-spec.json", "output": "src-build" }),
+            Some("session:test-coord"),
+        )
+        .unwrap();
+        assert_ne!(built["tool_success"], false);
+        std::fs::copy(dir.join("src-build/editable.pptx"), dir.join("source.pptx")).unwrap();
+
+        let call_driver = |payload: Value| -> Value {
+            let res = call_workflow_driver(&dir, payload);
+            assert_eq!(res["isError"], false, "driver error: {res}");
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // 1. Prepare pptx_restyle
+        let prep = call_driver(json!({
+            "op": "prepare",
+            "workflow": "pptx_restyle",
+            "coordinator": "session:test-coord",
+            "input": {
+                "source": "source.pptx",
+                "deliverable": "out/restyled.pptx",
+                "instructions": "Restyle into warm KDN theme with gold header card."
+            }
+        }));
+        assert_eq!(prep["workflow"], "pptx_restyle");
+        let wf_id = prep["workflow_id"].as_str().unwrap().to_string();
+
+        // 2. Turn 1: build job
+        let n1 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_restyle",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        assert_eq!(n1["done"], false);
+        let j1 = &n1["jobs"][0];
+        let out1 = j1["output_path"].as_str().unwrap();
+        std::fs::write(
+            dir.join(out1),
+            serde_json::to_string(&json!({
+                "canvas_color": "F8F6F1",
+                "upsert_texts": [{
+                    "shape_index": 1,
+                    "box": [48, 36, 520, 64],
+                    "size_pt": 28,
+                    "color": "B8860B",
+                    "bold": true
+                }],
+                "shapes": [{
+                    "id": "bar1",
+                    "preset": "rect",
+                    "box": [32, 36, 8, 64],
+                    "color": "B8860B",
+                    "z": -5
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 3. Turn 2: polish -> done=true
+        let n2 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_restyle",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        assert_eq!(n2["done"], false);
+        let out2 = n2["jobs"][0]["output_path"].as_str().unwrap();
+        std::fs::write(dir.join(out2), r#"{"done":true}"#).unwrap();
+
+        let n3 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_restyle",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        assert_eq!(n3["done"], true);
+
+        // 4. Finalize -> verify restyled deck, preserved text, and preserved speaker notes!
+        let fin = call_driver(json!({
+            "op": "finalize",
+            "workflow": "pptx_restyle",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        assert_eq!(fin["status"], "assembled");
+        assert_eq!(fin["preserved_text_boxes"], 1);
+        assert_eq!(fin["preserved_notes_slides"], 1);
+        assert!(dir.join("out/restyled.pptx").is_file());
+        assert!(dir.join("out/restyled-blank.pptx").is_file());
+        assert!(dir.join("out/restyled-rendered/slide-001.png").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

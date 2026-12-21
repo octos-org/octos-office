@@ -82,16 +82,53 @@ pub struct Page {
 #[serde(deny_unknown_fields)]
 pub struct NativeShape {
     pub id: String,
+    #[serde(default = "default_shape_preset")]
     pub preset: String,
     #[serde(rename = "box")]
     pub bounds: [f64; 4],
+    #[serde(default = "default_none_color")]
     pub color: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub border_color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub border_pt: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_end: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_end: Option<String>,
+    /// Custom vector path in local `[0..w, 0..h]` coordinates (`M/L/C/Q/Z`),
+    /// mapped directly to OOXML `a:custGeom` via DeckCraft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_radius_pt: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z: Option<i32>,
     #[serde(default)]
     pub rotation: f64,
+}
+fn default_shape_preset() -> String {
+    "rect".into()
+}
+fn default_none_color() -> String {
+    "none".into()
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextRun {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub italic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_pt: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,9 +139,15 @@ pub struct ArtworkLayer {
     pub bounds: [f64; 4],
     #[serde(default)]
     pub rotation: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z: Option<i32>,
     pub basis: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_crop: Option<crate::source_artwork::SourceCrop>,
+    /// Optional VectorCraft raster→vector tracing: replaces the raster image
+    /// with native editable OOXML `a:custGeom` Bezier shapes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vectorize: Option<crate::vector_trace::VectorizeSpec>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -127,6 +170,8 @@ pub struct Text {
     pub rotation: f64,
     #[serde(default)]
     pub format: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<TextRun>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bullet: Option<crate::bullet_list::BulletFormat>,
 }
@@ -244,28 +289,46 @@ impl Spec {
                     "duplicate or empty native shape ID"
                 );
                 ensure!(
-                    matches!(
-                        shape.preset.as_str(),
-                        "rect"
-                            | "roundRect"
-                            | "ellipse"
-                            | "rightArrow"
-                            | "leftArrow"
-                            | "downArrow"
-                            | "upArrow"
-                            | "triangle"
-                            | "chevron"
-                            | "line"
-                            | "donut"
-                            | "diamond"
-                    ),
+                    shape.path.is_some()
+                        || matches!(
+                            shape.preset.as_str(),
+                            "rect"
+                                | "roundRect"
+                                | "round1Rect"
+                                | "round2SameRect"
+                                | "snip1Rect"
+                                | "ellipse"
+                                | "rightArrow"
+                                | "leftArrow"
+                                | "downArrow"
+                                | "upArrow"
+                                | "triangle"
+                                | "chevron"
+                                | "line"
+                                | "straightConnector1"
+                                | "bentConnector3"
+                                | "curvedConnector3"
+                                | "donut"
+                                | "diamond"
+                                | "parallelogram"
+                                | "trapezoid"
+                                | "hexagon"
+                                | "octagon"
+                                | "star5"
+                                | "cloud"
+                                | "wedgeRectCallout"
+                        ),
                     "unsupported native shape preset"
                 );
                 geometry::rect(&json!(shape.bounds))?;
+                let is_no_fill = matches!(
+                    shape.color.trim().to_ascii_lowercase().as_str(),
+                    "" | "none" | "transparent"
+                );
                 let color = shape.color.trim_start_matches('#');
                 ensure!(
-                    color.len() == 6
-                        && color.bytes().all(|b| b.is_ascii_hexdigit())
+                    (is_no_fill
+                        || (color.len() == 6 && color.bytes().all(|b| b.is_ascii_hexdigit())))
                         && shape.rotation.is_finite()
                         && shape.rotation.abs() < 360.,
                     "invalid native shape color or angle"
@@ -281,6 +344,30 @@ impl Spec {
                     ensure!(
                         bpt.is_finite() && bpt > 0.0 && bpt <= 32.0,
                         "invalid native shape border_pt"
+                    );
+                }
+                if let Some(d) = &shape.dash {
+                    ensure!(
+                        matches!(
+                            d.as_str(),
+                            "solid" | "dash" | "dot" | "dashDot" | "sysDash" | "sysDot" | "lgDash"
+                        ),
+                        "unsupported native shape dash"
+                    );
+                }
+                for end in [&shape.head_end, &shape.tail_end].into_iter().flatten() {
+                    ensure!(
+                        matches!(
+                            end.as_str(),
+                            "none" | "triangle" | "stealth" | "diamond" | "oval" | "arrow"
+                        ),
+                        "unsupported native shape line end"
+                    );
+                }
+                if let Some(cr) = shape.corner_radius_pt {
+                    ensure!(
+                        cr.is_finite() && (0.0..=200.0).contains(&cr),
+                        "invalid native shape corner_radius_pt"
                     );
                 }
             }
