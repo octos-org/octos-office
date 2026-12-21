@@ -169,10 +169,9 @@ fn collect(shapes: &[Shape], blocks: &mut Vec<(String, String)>) {
     for shape in shapes {
         if shape.hidden
             || shape.locked
-            || shape
-                .partial_locks
-                .iter()
-                .any(|(k, v)| k == "noTextEdit" && *v)
+            || shape.raw_ext.as_deref().is_some_and(|x| {
+                x.contains("noTextEdit=\"1\"") || x.contains("noTextEdit=\"true\"")
+            })
         {
             continue;
         }

@@ -22,6 +22,8 @@ use image::{GenericImageView, RgbImage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use sha2::{Digest, Sha256};
+
 use crate::pptx_bridge;
 
 const PREVIEW_WIDTH: u32 = 1376;
@@ -52,6 +54,10 @@ pub struct PackedPagePrep {
     pub ref_sha256: String,
     pub bg_path: String,
     pub bg_sha256: String,
+    #[serde(default)]
+    pub is_raw_image: bool,
+    #[serde(default)]
+    pub canvas_color: Option<String>,
     pub canvas: CanvasSpec,
     pub ref_preview: String,
     pub bg_preview: Option<String>,
@@ -92,6 +98,8 @@ pub struct PackedPageState {
     pub last_render_png: Option<String>,
     #[serde(default)]
     pub last_render_preview: Option<String>,
+    #[serde(default)]
+    pub last_blank_preview: Option<String>,
     #[serde(default)]
     pub last_overview_jpg: Option<String>,
     #[serde(default)]
@@ -225,22 +233,32 @@ fn prepare_one_page(
     let ref_preview_rel = format!("{dir_rel}/ref-1376.jpg");
     save_jpeg_preview(&ref_img, &workspace.join(&ref_preview_rel), PREVIEW_WIDTH)?;
 
-    let (bg_path, bg_sha256, bg_preview) = match spec.background {
+    let ref_rgb = ref_img.to_rgb8();
+    let (bg_path, bg_sha256, bg_preview, is_raw_image, canvas_color) = match spec.background {
         Some((bp, bsha)) => {
             let bg_img = image::open(workspace.join(bp))
                 .wrap_err_with(|| format!("open background image `{bp}`"))?;
             let bg_preview_rel = format!("{dir_rel}/bg-1376.jpg");
             save_jpeg_preview(&bg_img, &workspace.join(&bg_preview_rel), PREVIEW_WIDTH)?;
-            (bp.to_string(), bsha.to_string(), Some(bg_preview_rel))
+            (
+                bp.to_string(),
+                bsha.to_string(),
+                Some(bg_preview_rel),
+                false,
+                None,
+            )
         }
-        None => (
-            spec.reference.to_string(),
-            spec.ref_sha256.to_string(),
-            None,
-        ),
+        None => {
+            // Raw-image reconstruction mode: NEVER embed the text-bearing reference image
+            // as the slide background. Generate a clean solid canvas sampled from the
+            // reference border so all cards/shapes/artwork are genuinely reconstructed.
+            let clean_rel = format!("{dir_rel}/clean-canvas.png");
+            let (clean_sha, hex_color) =
+                generate_clean_canvas_png(&ref_rgb, &workspace.join(&clean_rel))?;
+            (clean_rel, clean_sha, None, true, Some(hex_color))
+        }
     };
 
-    let ref_rgb = ref_img.to_rgb8();
     let ocr_rel = format!("{dir_rel}/ocr.json");
     let ocr_lines = run_ocr_and_sample(
         workspace,
@@ -259,6 +277,8 @@ fn prepare_one_page(
         ref_sha256: spec.ref_sha256.to_string(),
         bg_path,
         bg_sha256,
+        is_raw_image,
+        canvas_color,
         canvas,
         ref_preview: ref_preview_rel,
         bg_preview,
@@ -396,6 +416,52 @@ fn build_initial_ocr_draft(
     };
 
     Ok((draft_spec_rel, overview))
+}
+
+fn generate_clean_canvas_png(rgb: &RgbImage, dest: &Path) -> Result<(String, String)> {
+    let (w, h) = rgb.dimensions();
+    let margin = 16.min(w / 8).min(h / 8).max(1);
+    let step_x = (w / 64).max(1);
+    let step_y = (h / 36).max(1);
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    for y in (0..margin).chain(h.saturating_sub(margin)..h) {
+        let mut x = 0;
+        while x < w {
+            let p = rgb.get_pixel(x, y).0;
+            rs.push(p[0]);
+            gs.push(p[1]);
+            bs.push(p[2]);
+            x += step_x;
+        }
+    }
+    for x in (0..margin).chain(w.saturating_sub(margin)..w) {
+        let mut y = margin;
+        while y < h.saturating_sub(margin) {
+            let p = rgb.get_pixel(x, y).0;
+            rs.push(p[0]);
+            gs.push(p[1]);
+            bs.push(p[2]);
+            y += step_y;
+        }
+    }
+    let median = |v: &mut Vec<u8>| -> u8 {
+        if v.is_empty() {
+            return 248;
+        }
+        v.sort_unstable();
+        v[v.len() / 2]
+    };
+    let bg = [median(&mut rs), median(&mut gs), median(&mut bs)];
+    let hex = format!("{:02X}{:02X}{:02X}", bg[0], bg[1], bg[2]);
+    let canvas = RgbImage::from_pixel(w, h, image::Rgb(bg));
+    let mut buf = std::io::Cursor::new(Vec::new());
+    canvas.write_to(&mut buf, image::ImageFormat::Png)?;
+    let bytes = buf.into_inner();
+    let sha = format!("{:x}", Sha256::digest(&bytes));
+    fs::write(dest, &bytes)?;
+    Ok((sha, hex))
 }
 
 fn save_jpeg_preview(img: &image::DynamicImage, dest: &Path, max_width: u32) -> Result<()> {
@@ -744,6 +810,7 @@ fn process_one_reply(
                     state.last_cycle_dir = Some(outcome.cycle_dir_rel);
                     state.last_render_png = Some(outcome.render_png_rel);
                     state.last_render_preview = Some(outcome.render_preview_rel);
+                    state.last_blank_preview = outcome.blank_preview_rel;
                     state.last_overview_jpg = outcome.overview_jpg_rel;
                     state.last_qa_summary = Some(outcome.qa_summary);
                     state.last_render_dims = Some(outcome.render_dims);
@@ -804,6 +871,7 @@ struct MakerOutcome {
     cycle_dir_rel: String,
     render_png_rel: String,
     render_preview_rel: String,
+    blank_preview_rel: Option<String>,
     overview_jpg_rel: Option<String>,
     qa_summary: Value,
     render_dims: [u32; 2],
@@ -877,6 +945,16 @@ fn execute_maker_reply(
         PREVIEW_WIDTH,
     )?;
 
+    let blank_preview_rel = cycle["renders"]["blank"]["pages"][0]["path"]
+        .as_str()
+        .filter(|p| workspace.join(p).is_file())
+        .and_then(|blank_png| {
+            let img = image::open(workspace.join(blank_png)).ok()?;
+            let rel = format!("{dir_rel}/blank-a{attempt}.jpg");
+            save_jpeg_preview(&img, &workspace.join(&rel), PREVIEW_WIDTH).ok()?;
+            Some(rel)
+        });
+
     let overview_jpg_rel = cycle["review_overview"]["path"]
         .as_str()
         .map(str::to_string)
@@ -893,6 +971,7 @@ fn execute_maker_reply(
         cycle_dir_rel,
         render_png_rel,
         render_preview_rel,
+        blank_preview_rel,
         overview_jpg_rel,
         qa_summary,
         render_dims: [rw, rh],
@@ -918,7 +997,9 @@ fn apply_maker_delta_if_needed(
             .is_some_and(Value::is_array);
     let has_delta = obj.contains_key("upsert")
         || obj.contains_key("remove")
-        || obj.contains_key("styles_upsert");
+        || obj.contains_key("styles_upsert")
+        || obj.contains_key("native_shapes")
+        || obj.contains_key("artwork_layers");
     if has_full_texts || !has_delta {
         return Ok(parsed);
     }
@@ -1003,6 +1084,20 @@ fn apply_maker_delta_if_needed(
         "styles": styles,
         "texts": texts
     });
+    if let Some(shapes) = obj
+        .get("native_shapes")
+        .or_else(|| base["pages"][0].get("native_shapes"))
+        .filter(|v| v.is_array())
+    {
+        merged["native_shapes"] = shapes.clone();
+    }
+    if let Some(layers) = obj
+        .get("artwork_layers")
+        .or_else(|| base["pages"][0].get("artwork_layers"))
+        .filter(|v| v.is_array())
+    {
+        merged["artwork_layers"] = layers.clone();
+    }
     if let Some(notes) = obj.get("notes") {
         merged["notes"] = notes.clone();
     }
@@ -1245,8 +1340,24 @@ fn normalize_maker_spec(prep: &PackedPagePrep, spec_dir_rel: &str, raw: &Value) 
         "copy": copy_map,
         "texts": clean_texts
     });
-    if let Some(shapes) = page_src.get("native_shapes").filter(|v| v.is_array()) {
-        page_obj["native_shapes"] = shapes.clone();
+    let mut used_layer_ids = BTreeSet::new();
+    if let Some(raw_shapes) = page_src.get("native_shapes").and_then(Value::as_array) {
+        let clean_shapes = normalize_native_shapes(raw_shapes, cw, ch, &mut used_layer_ids);
+        if !clean_shapes.is_empty() {
+            page_obj["native_shapes"] = Value::Array(clean_shapes);
+        }
+    }
+    if let Some(raw_layers) = page_src.get("artwork_layers").and_then(Value::as_array) {
+        let clean_layers = normalize_artwork_layers(
+            raw_layers,
+            prep,
+            &ref_rel_from_spec,
+            &clean_texts,
+            &mut used_layer_ids,
+        );
+        if !clean_layers.is_empty() {
+            page_obj["artwork_layers"] = Value::Array(clean_layers);
+        }
     }
     if let Some(bullets) = page_src.get("bullet_lists").filter(|v| v.is_array()) {
         page_obj["bullet_lists"] = bullets.clone();
@@ -1269,6 +1380,276 @@ fn normalize_maker_spec(prep: &PackedPagePrep, spec_dir_rel: &str, raw: &Value) 
         "styles": clean_styles,
         "pages": [page_obj]
     }))
+}
+
+fn normalize_shape_preset(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "rect" | "rectangle" | "box" | "bar" => "rect",
+        "roundrect" | "round_rect" | "roundedrect" | "rounded_rect" | "card" | "pill" => {
+            "roundRect"
+        }
+        "ellipse" | "circle" | "oval" => "ellipse",
+        "rightarrow" | "right_arrow" | "arrow" => "rightArrow",
+        "leftarrow" | "left_arrow" => "leftArrow",
+        "downarrow" | "down_arrow" => "downArrow",
+        "uparrow" | "up_arrow" => "upArrow",
+        "triangle" => "triangle",
+        "chevron" => "chevron",
+        "line" | "divider" => "line",
+        "donut" | "ring" => "donut",
+        "diamond" => "diamond",
+        _ => "roundRect",
+    }
+}
+
+fn normalize_native_shapes(
+    raw_shapes: &[Value],
+    cw: f64,
+    ch: f64,
+    used_ids: &mut BTreeSet<String>,
+) -> Vec<Value> {
+    let mut out = Vec::with_capacity(raw_shapes.len());
+    for (idx, sval) in raw_shapes.iter().enumerate() {
+        let Some(sobj) = sval.as_object() else {
+            continue;
+        };
+        let Some(raw_box) = sobj
+            .get("box")
+            .and_then(Value::as_array)
+            .filter(|a| a.len() == 4)
+        else {
+            continue;
+        };
+        let (Some(mut x), Some(mut y), Some(mut w), Some(mut h)) = (
+            raw_box[0].as_f64(),
+            raw_box[1].as_f64(),
+            raw_box[2].as_f64(),
+            raw_box[3].as_f64(),
+        ) else {
+            continue;
+        };
+        if ![x, y, w, h].iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        x = x.clamp(0.0, (cw - 2.0).max(0.0));
+        y = y.clamp(0.0, (ch - 2.0).max(0.0));
+        w = w.min(cw - x).max(2.0);
+        h = h.min(ch - y).max(2.0);
+
+        let base_id = sobj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("sh{:02}", idx + 1));
+        let mut id = base_id.clone();
+        let mut suffix = 2u32;
+        while !used_ids.insert(id.clone()) {
+            id = format!("{base_id}-{suffix}");
+            suffix += 1;
+        }
+
+        let preset = sobj
+            .get("preset")
+            .and_then(Value::as_str)
+            .map(normalize_shape_preset)
+            .unwrap_or("roundRect");
+        let color = sobj
+            .get("color")
+            .or_else(|| sobj.get("fill"))
+            .and_then(Value::as_str)
+            .map(normalize_hex_color)
+            .unwrap_or_else(|| "FFFFFF".into());
+
+        let mut item = Map::new();
+        item.insert("id".into(), json!(id));
+        item.insert("preset".into(), json!(preset));
+        item.insert(
+            "box".into(),
+            json!([x.round(), y.round(), w.round(), h.round()]),
+        );
+        item.insert("color".into(), json!(color));
+        if let Some(bc) = sobj
+            .get("border_color")
+            .or_else(|| sobj.get("stroke"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            item.insert("border_color".into(), json!(normalize_hex_color(bc)));
+            let bpt = sobj
+                .get("border_pt")
+                .or_else(|| sobj.get("stroke_pt"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(1.0)
+                .clamp(0.25, 16.0);
+            item.insert("border_pt".into(), json!(bpt));
+        }
+        if let Some(rot) = sobj
+            .get("rotation")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && v.abs() < 360.0 && *v != 0.0)
+        {
+            item.insert("rotation".into(), json!(rot));
+        }
+        out.push(Value::Object(item));
+    }
+    out
+}
+
+fn normalize_artwork_layers(
+    raw_layers: &[Value],
+    prep: &PackedPagePrep,
+    ref_rel_from_spec: &str,
+    clean_texts: &[Value],
+    used_ids: &mut BTreeSet<String>,
+) -> Vec<Value> {
+    let cw = prep.canvas.width_px;
+    let ch = prep.canvas.height_px;
+    let cw_u = cw.round().max(1.0) as u32;
+    let ch_u = ch.round().max(1.0) as u32;
+    let slide_area = (cw * ch).max(1.0);
+
+    // Collect all text boxes (PaddleOCR + Maker texts) so overlapping text pixels
+    // inside any cropped illustration are automatically masked transparent.
+    let mut text_boxes: Vec<[u32; 4]> = Vec::new();
+    let pad = 4u32;
+    let push_box = |boxes: &mut Vec<[u32; 4]>, b: [f64; 4]| {
+        let x0 = (b[0].floor().max(0.0) as u32).saturating_sub(pad);
+        let y0 = (b[1].floor().max(0.0) as u32).saturating_sub(pad);
+        let x1 = ((b[0] + b[2]).ceil().max(1.0) as u32 + pad).min(cw_u);
+        let y1 = ((b[1] + b[3]).ceil().max(1.0) as u32 + pad).min(ch_u);
+        if x1 > x0 && y1 > y0 {
+            boxes.push([x0, y0, x1 - x0, y1 - y0]);
+        }
+    };
+    for l in &prep.ocr_lines {
+        push_box(&mut text_boxes, l.box_px);
+    }
+    for t in clean_texts {
+        if let Some(arr) = t["box"].as_array().filter(|a| a.len() == 4)
+            && let (Some(x), Some(y), Some(w), Some(h)) = (
+                arr[0].as_f64(),
+                arr[1].as_f64(),
+                arr[2].as_f64(),
+                arr[3].as_f64(),
+            )
+        {
+            push_box(&mut text_boxes, [x, y, w, h]);
+        }
+    }
+
+    let mut out = Vec::new();
+    for (idx, lval) in raw_layers.iter().enumerate() {
+        let Some(lobj) = lval.as_object() else {
+            continue;
+        };
+        let raw_box = lobj
+            .get("box")
+            .and_then(Value::as_array)
+            .filter(|a| a.len() == 4);
+        let crop_arr = lobj
+            .get("source_crop")
+            .and_then(|sc| {
+                sc.as_array().filter(|a| a.len() == 4).or_else(|| {
+                    sc.get("bounds")
+                        .and_then(Value::as_array)
+                        .filter(|a| a.len() == 4)
+                })
+            })
+            .or(raw_box);
+        let Some(crop_a) = crop_arr else {
+            continue;
+        };
+        let (Some(cx), Some(cy), Some(cw_f), Some(ch_f)) = (
+            crop_a[0].as_f64(),
+            crop_a[1].as_f64(),
+            crop_a[2].as_f64(),
+            crop_a[3].as_f64(),
+        ) else {
+            continue;
+        };
+        if ![cx, cy, cw_f, ch_f].iter().all(|v| v.is_finite()) || cw_f <= 4.0 || ch_f <= 4.0 {
+            continue;
+        }
+        let cx0 = (cx.floor().max(0.0) as u32).min(cw_u.saturating_sub(2));
+        let cy0 = (cy.floor().max(0.0) as u32).min(ch_u.saturating_sub(2));
+        let cw_crop = (cw_f.ceil() as u32).min(cw_u - cx0).max(2);
+        let ch_crop = (ch_f.ceil() as u32).min(ch_u - cy0).max(2);
+        // Reject full-slide or oversized (>42% area) raster crops to prevent raster cheating.
+        if (f64::from(cw_crop) * f64::from(ch_crop)) / slide_area > 0.42
+            || (cw_crop >= cw_u && ch_crop >= ch_u)
+        {
+            continue;
+        }
+
+        let (bx, by, bw, bh) = if let Some(ba) = raw_box
+            && let (Some(x), Some(y), Some(w), Some(h)) = (
+                ba[0].as_f64(),
+                ba[1].as_f64(),
+                ba[2].as_f64(),
+                ba[3].as_f64(),
+            )
+            && [x, y, w, h].iter().all(|v| v.is_finite())
+            && w > 2.0
+            && h > 2.0
+        {
+            let x = x.clamp(0.0, (cw - 2.0).max(0.0));
+            let y = y.clamp(0.0, (ch - 2.0).max(0.0));
+            (x, y, w.min(cw - x).max(2.0), h.min(ch - y).max(2.0))
+        } else {
+            (
+                f64::from(cx0),
+                f64::from(cy0),
+                f64::from(cw_crop),
+                f64::from(ch_crop),
+            )
+        };
+
+        let mut exclude = Vec::new();
+        for tb in &text_boxes {
+            let ix0 = tb[0].max(cx0);
+            let iy0 = tb[1].max(cy0);
+            let ix1 = (tb[0] + tb[2]).min(cx0 + cw_crop);
+            let iy1 = (tb[1] + tb[3]).min(cy0 + ch_crop);
+            if ix1 > ix0 && iy1 > iy0 {
+                exclude.push([ix0, iy0, ix1 - ix0, iy1 - iy0]);
+            }
+        }
+
+        let base_id = lobj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("art{:02}", idx + 1));
+        let mut id = base_id.clone();
+        let mut suffix = 2u32;
+        while !used_ids.insert(id.clone()) {
+            id = format!("{base_id}-{suffix}");
+            suffix += 1;
+        }
+        let basis = lobj
+            .get("basis")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("pictorial illustration cropped from source with text masked");
+
+        out.push(json!({
+            "id": id,
+            "image": { "path": ref_rel_from_spec, "sha256": prep.ref_sha256 },
+            "box": [bx.round(), by.round(), bw.round(), bh.round()],
+            "basis": basis,
+            "source_crop": {
+                "bounds": [cx0, cy0, cw_crop, ch_crop],
+                "exclude": exclude
+            }
+        }));
+    }
+    out
 }
 
 fn normalize_font_name(raw: &str) -> String {
@@ -1438,8 +1819,19 @@ fn execute_reviewer_reply(
         }
     }
 
-    // Ensure source_detail_review satisfies whole_page acceptance contract.
-    if accepted {
+    // Ensure source_detail_review satisfies whole_page acceptance/re-review contract.
+    let prior_ids = load_prior_finding_ids(workspace, short_id, page_id);
+    if accepted || !prior_ids.is_empty() {
+        let mut active_ids = BTreeSet::new();
+        for key in ["critical_defects", "open_required_findings"] {
+            if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                for f in arr {
+                    if let Some(id) = f["id"].as_str() {
+                        active_ids.insert(id.to_string());
+                    }
+                }
+            }
+        }
         let sdr = obj
             .entry("source_detail_review".to_string())
             .or_insert_with(|| json!({}));
@@ -1447,12 +1839,12 @@ fn execute_reviewer_reply(
             *sdr = json!({});
         }
         let sdr_obj = sdr.as_object_mut().unwrap();
-        sdr_obj.insert("scope".into(), json!("whole_page"));
-        if !sdr_obj.get("regions").is_some_and(Value::is_object) {
-            sdr_obj.insert("regions".into(), json!({}));
+        if accepted {
+            sdr_obj.insert("scope".into(), json!("whole_page"));
+            if !sdr_obj.get("regions").is_some_and(Value::is_object) {
+                sdr_obj.insert("regions".into(), json!({}));
+            }
         }
-        // Carry non-empty resolved_findings entries for any prior rejected findings.
-        let prior_ids = load_prior_finding_ids(workspace, short_id, page_id);
         if !prior_ids.is_empty() {
             let resolved = sdr_obj
                 .entry("resolved_findings".to_string())
@@ -1462,15 +1854,18 @@ fn execute_reviewer_reply(
             }
             let rmap = resolved.as_object_mut().unwrap();
             for pid in prior_ids {
-                if !rmap
-                    .get(&pid)
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty())
+                if !active_ids.contains(&pid)
+                    && !rmap
+                        .get(&pid)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
                 {
-                    rmap.insert(
-                        pid,
-                        json!("Verified fixed in current full-page render comparison against reference."),
-                    );
+                    let note = if accepted {
+                        "Verified fixed in current full-page render comparison against reference."
+                    } else {
+                        "Addressed or superseded by updated findings on this revised candidate."
+                    };
+                    rmap.insert(pid, json!(note));
                 }
             }
         }
@@ -1800,12 +2195,24 @@ fn build_maker_prompt(
           {\"styles\":{\"title\":{\"font\":\"Noto Sans SC\",\"size_pt\":32,\"color\":\"1A1A1A\",\"bold\":true,\"align\":\"left\",\"anchor\":\"middle\",\"wrap\":false}},\"texts\":[{\"id\":\"t01\",\"style\":\"title\",\"text\":\"...\",\"box\":[118,92,2240,184]}]}"
     };
 
+    let raw_mode_rules = if prep.is_raw_image {
+        let ccol = prep.canvas_color.as_deref().unwrap_or("F8F6F1");
+        format!(
+            "- RAW-IMAGE FULL RECONSTRUCTION MODE: No blank background image was provided; the base canvas is a clean solid `#{ccol}` sheet (`clean-canvas.png`). NEVER rely on the background to supply visual structure! NEVER paraphrase or rewrite source text — keep every OCR/reference title, subtitle, and label verbatim.\n\
+            - Emit `native_shapes` (painted in order BEHIND all text!) to reconstruct ALL structural UI elements as true editable PowerPoint vector shapes: section panels, rounded cards, gold/gray header bars, pill badges, vertical accent bars, dark bottom banners, table cells, arrows, and callout boxes. Each shape is `{{\"id\":\"sh01\",\"preset\":\"roundRect\",\"box\":[x,y,w,h],\"color\":\"FFFFFF\",\"border_color\":\"C9A227\",\"border_pt\":1.5}}` (presets: `rect`, `roundRect`, `ellipse`, `rightArrow`, `leftArrow`, `downArrow`, `upArrow`, `triangle`, `chevron`, `donut`, `diamond`).\n\
+            - Emit `artwork_layers` ONLY for genuine non-text pictorial illustrations/icons (e.g. human figure, brain diagram, balance scale, gear flywheel, small icons) as `{{\"id\":\"art01\",\"box\":[x,y,w,h],\"source_crop\":[x,y,w,h],\"basis\":\"center illustration\"}}` (max 40% slide area each; any overlapping OCR/text pixels are automatically masked transparent so ZERO raster text leaks).\n"
+        )
+    } else {
+        String::new()
+    };
+
     let mut prompt = format!(
         "Task: {} page `{}` as a faithful editable 16:9 PowerPoint slide.\n\
         {image_legend}\n\
         Canvas coordinates: `width_px={}`, `height_px={}`, `width_in={:.4}`, `height_in={:.4}`. \
         All `box` values are `[x, y, width, height]` in canvas pixels (NOT `[x1, y1, x2, y2]`).\n\
         Rules:\n\
+        {raw_mode_rules}\
         - Use `\"Noto Sans SC\"` (bundled sans-serif CJK; avoid serif fonts); set `bold: true` on main titles (~32 pt black), headers, badges, and emphasized labels.\n\
         - Ensure EVERY canonical text label appears verbatim (exact wording, numbers, punctuation, symbols, and EVERY repeated occurrence as separate entries with unique `id`s). Fix any OCR misreads, split merged OCR lines, and add any labels OCR missed.\n\
         - Compare reference vs draft visually: fix any overlap, clipping, misalignment, wrong font size/bold/color, or icon/border collision. Give single-line labels (`wrap: false`) generous width (~12% wider than text) and `margins_px: [0,0,0,0]`.\n\
@@ -1864,11 +2271,17 @@ fn build_maker_prompt(
             && let Ok(raw) = fs::read_to_string(workspace.join(spec_rel))
             && let Ok(prev_spec) = serde_json::from_str::<Value>(&raw)
         {
-            let compact_prev = json!({
+            let mut compact_prev = json!({
                 "styles": prev_spec["styles"],
                 "texts": prev_spec["pages"][0]["texts"]
             });
-            prompt.push_str("\n[Current Spec JSON — emit compact delta patch (`styles_upsert`, `upsert`, `remove`) against this]\n");
+            if let Some(shapes) = prev_spec["pages"][0].get("native_shapes") {
+                compact_prev["native_shapes"] = shapes.clone();
+            }
+            if let Some(layers) = prev_spec["pages"][0].get("artwork_layers") {
+                compact_prev["artwork_layers"] = layers.clone();
+            }
+            prompt.push_str("\n[Current Spec JSON — emit compact delta patch (`styles_upsert`, `upsert`, `remove`, plus optional `native_shapes`/`artwork_layers`) against this]\n");
             prompt.push_str(&serde_json::to_string(&compact_prev).unwrap_or_default());
             prompt.push('\n');
         }
@@ -1927,11 +2340,24 @@ fn build_reviewer_prompt(
     if let Some(ov) = &state.last_overview_jpg {
         attachments.push(ov.clone());
     }
+    let has_blank_attach = prep.is_raw_image && state.last_blank_preview.is_some();
+    if has_blank_attach && let Some(bp) = &state.last_blank_preview {
+        attachments.push(bp.clone());
+    }
     let [rw, rh] = state.last_render_dims.unwrap_or([PREVIEW_WIDTH, 774]);
+    let img_desc = if has_blank_attach {
+        format!(
+            "Attached images in exact order: (1) original reference slide, (2) actual DeckCraft rendered editable slide ({rw}x{rh} px), (3) side-by-side [reference | render] comparison overview, (4) text-stripped anti-cheat render (native text removed — MUST show zero readable target text and MUST show native vector cards/headers/shapes)."
+        )
+    } else {
+        format!(
+            "Attached images in exact order: (1) original reference slide, (2) actual DeckCraft rendered editable slide ({rw}x{rh} px), (3) side-by-side [reference | render] comparison overview."
+        )
+    };
 
     let mut prompt = format!(
         "Task: Independently review editable PPTX candidate for page `{}`.\n\
-        Attached images in exact order: (1) original reference slide, (2) actual DeckCraft rendered editable slide ({rw}x{rh} px), (3) side-by-side [reference | render] comparison overview.\n\
+        {img_desc}\n\
         Acceptance threshold: `min_score = {min_score}` AND zero `critical_defects` AND zero `open_required_findings`.\n\
         Rubric (must sum to `score` 0..100): `content` (0..20), `editability` (0..20), `typography` (0..20), `readability` (0..15), `fidelity` (0..15), `sources` (0..10).\n\
         Audit carefully against the original reference and canonical copy:\n\

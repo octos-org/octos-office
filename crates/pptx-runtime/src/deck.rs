@@ -244,16 +244,27 @@ fn from_spec(ctx: &Context, spec: &Spec) -> Result<Presentation> {
             xfrm.rot = shape.rotation;
             let color =
                 model::Rgba::from_hex(&shape.color).context("invalid native shape color")?;
+            let line = if let Some(bc) = &shape.border_color {
+                let bcolor =
+                    model::Rgba::from_hex(bc).context("invalid native shape border_color")?;
+                model::Line {
+                    fill: Some(Fill::solid(ColorRef::rgb(bcolor))),
+                    width: Some(shape.border_pt.unwrap_or(1.0)),
+                    ..Default::default()
+                }
+            } else {
+                model::Line {
+                    fill: Some(Fill::None),
+                    ..Default::default()
+                }
+            };
             slide.shapes.push(Shape {
                 id: ShapeId(alloc(&mut doc)?),
                 name: format!("octos:shape:{}", shape.id),
                 xfrm: Some(xfrm),
                 geom: model::Geom::preset(&shape.preset),
                 fill: Some(Fill::solid(ColorRef::rgb(color))),
-                line: Some(model::Line {
-                    fill: Some(Fill::None),
-                    ..Default::default()
-                }),
+                line: Some(line),
                 ..Default::default()
             });
         }

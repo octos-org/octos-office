@@ -9,10 +9,9 @@ fn editable_text(shapes: &[Shape], out: &mut BTreeMap<String, Vec<String>>) {
     for shape in shapes {
         if shape.hidden
             || shape.locked
-            || shape
-                .partial_locks
-                .iter()
-                .any(|(key, v)| key == "noTextEdit" && *v)
+            || shape.raw_ext.as_deref().is_some_and(|x| {
+                x.contains("noTextEdit=\"1\"") || x.contains("noTextEdit=\"true\"")
+            })
         {
             continue;
         }
