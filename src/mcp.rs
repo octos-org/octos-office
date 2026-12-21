@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::{
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::{error, info};
 
-use crate::{docx, pptx, read, xlsx};
+use crate::{docx, pptx, pptx_bridge, read, workflow, xlsx};
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -165,7 +165,9 @@ impl McpServer {
                     },
                     "required": ["input_dir", "output"]
                 }
-            }
+            },
+            pptx_bridge::pptx_tool_definition(),
+            workflow::workflow_driver_definition()
         ])
     }
 
@@ -199,12 +201,20 @@ impl McpServer {
                 "result": { "tools": Self::tool_definitions() }
             })),
             "tools/call" => {
-                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let args = params
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let result = self.call_tool(name, args);
+                let workspace = self.workspace.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || call_tool_sync(&workspace, &name, args))
+                        .await
+                        .unwrap_or_else(|e| error_result(format!("tool worker join error: {e}")));
                 Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
             }
             _ => Some(json!({
@@ -215,64 +225,65 @@ impl McpServer {
         }
     }
 
-    fn resolve_path(&self, raw: &str) -> PathBuf {
+    fn resolve_path(workspace: &Path, raw: &str) -> PathBuf {
         let p = PathBuf::from(raw);
         if p.is_absolute() {
             p
         } else {
-            self.workspace.join(p)
+            workspace.join(p)
         }
     }
+}
 
-    fn call_tool(&self, name: &str, args: Value) -> Value {
-        match name {
-            "office_create_docx" => match serde_json::from_value::<docx::DocxInput>(args) {
-                Ok(input) => text_result(
-                    docx::generate(input, &self.workspace)
-                        .map(|p| format!("Created DOCX: {}", p.display())),
-                ),
-                Err(e) => error_result(format!("invalid office_create_docx arguments: {e}")),
-            },
-            "office_create_xlsx" => match serde_json::from_value::<xlsx::XlsxInput>(args) {
-                Ok(input) => text_result(
-                    xlsx::generate(input, &self.workspace)
-                        .map(|p| format!("Created XLSX: {}", p.display())),
-                ),
-                Err(e) => error_result(format!("invalid office_create_xlsx arguments: {e}")),
-            },
-            "office_create_pptx" => match serde_json::from_value::<pptx::PptxInput>(args) {
-                Ok(input) => text_result(
-                    pptx::generate(input, &self.workspace)
-                        .map(|p| format!("Created PPTX: {}", p.display())),
-                ),
-                Err(e) => error_result(format!("invalid office_create_pptx arguments: {e}")),
-            },
-            "office_extract" => match serde_json::from_value::<ExtractArgs>(args) {
-                Ok(a) => text_result(read::extract_text(&self.resolve_path(&a.path))),
-                Err(e) => error_result(format!("invalid office_extract arguments: {e}")),
-            },
-            "office_unpack" => match serde_json::from_value::<UnpackArgs>(args) {
-                Ok(a) => text_result(
-                    read::unpack_ooxml(
-                        &self.resolve_path(&a.path),
-                        &self.resolve_path(&a.output_dir),
-                    )
-                    .map(|n| format!("Unpacked {n} files into {}", a.output_dir)),
-                ),
-                Err(e) => error_result(format!("invalid office_unpack arguments: {e}")),
-            },
-            "office_pack" => match serde_json::from_value::<PackArgs>(args) {
-                Ok(a) => text_result(
-                    read::pack_ooxml(
-                        &self.resolve_path(&a.input_dir),
-                        &self.resolve_path(&a.output),
-                    )
-                    .map(|n| format!("Packed {n} files into {}", a.output)),
-                ),
-                Err(e) => error_result(format!("invalid office_pack arguments: {e}")),
-            },
-            other => error_result(format!("unknown tool: {other}")),
-        }
+fn call_tool_sync(workspace: &Path, name: &str, args: Value) -> Value {
+    match name {
+        "office_create_docx" => match serde_json::from_value::<docx::DocxInput>(args) {
+            Ok(input) => text_result(
+                docx::generate(input, workspace).map(|p| format!("Created DOCX: {}", p.display())),
+            ),
+            Err(e) => error_result(format!("invalid office_create_docx arguments: {e}")),
+        },
+        "office_create_xlsx" => match serde_json::from_value::<xlsx::XlsxInput>(args) {
+            Ok(input) => text_result(
+                xlsx::generate(input, workspace).map(|p| format!("Created XLSX: {}", p.display())),
+            ),
+            Err(e) => error_result(format!("invalid office_create_xlsx arguments: {e}")),
+        },
+        "office_create_pptx" => match serde_json::from_value::<pptx::PptxInput>(args) {
+            Ok(input) => text_result(
+                pptx::generate(input, workspace).map(|p| format!("Created PPTX: {}", p.display())),
+            ),
+            Err(e) => error_result(format!("invalid office_create_pptx arguments: {e}")),
+        },
+        "office_extract" => match serde_json::from_value::<ExtractArgs>(args) {
+            Ok(a) => text_result(read::extract_text(&McpServer::resolve_path(
+                workspace, &a.path,
+            ))),
+            Err(e) => error_result(format!("invalid office_extract arguments: {e}")),
+        },
+        "office_unpack" => match serde_json::from_value::<UnpackArgs>(args) {
+            Ok(a) => text_result(
+                read::unpack_ooxml(
+                    &McpServer::resolve_path(workspace, &a.path),
+                    &McpServer::resolve_path(workspace, &a.output_dir),
+                )
+                .map(|n| format!("Unpacked {n} files into {}", a.output_dir)),
+            ),
+            Err(e) => error_result(format!("invalid office_unpack arguments: {e}")),
+        },
+        "office_pack" => match serde_json::from_value::<PackArgs>(args) {
+            Ok(a) => text_result(
+                read::pack_ooxml(
+                    &McpServer::resolve_path(workspace, &a.input_dir),
+                    &McpServer::resolve_path(workspace, &a.output),
+                )
+                .map(|n| format!("Packed {n} files into {}", a.output)),
+            ),
+            Err(e) => error_result(format!("invalid office_pack arguments: {e}")),
+        },
+        "pptx_tool" => pptx_bridge::pptx_mcp_result(workspace, args),
+        "workflow_driver" => workflow::call_workflow_driver(workspace, args),
+        other => error_result(format!("unknown tool: {other}")),
     }
 }
 

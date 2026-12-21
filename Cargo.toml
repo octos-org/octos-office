@@ -1,10 +1,17 @@
+[workspace]
+resolver = "2"
+members = [".", "crates/pptx-runtime"]
+
+[profile.release]
+strip = "symbols"
+
 [package]
 name = "octos-office"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 license = "Apache-2.0"
-description = "Standalone Office & PPTX CLI and MCP server for Octos (DOCX, XLSX, PPTX)"
+description = "Standalone Office & Native DeckCraft PPTX CLI and MCP server for Octos (DOCX, XLSX, PPTX)"
 repository = "https://github.com/octos-org/octos-office"
 
 [[bin]]
@@ -13,12 +20,15 @@ path = "src/main.rs"
 
 [dependencies]
 axum = "0.8"
+base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 eyre = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+octos-pptx = { path = "crates/pptx-runtime" }
 quick-xml = "0.38"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -26,3 +36,6 @@ zip = { version = "9.2.2", default-features = false, features = ["deflate"] }
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[patch.crates-io]
+krilla = { git = "https://github.com/storytold/craft-libs", rev = "c5a1cbfb5f9049f9270955caffb5bee5997aebf7", version = "=0.8.2" }

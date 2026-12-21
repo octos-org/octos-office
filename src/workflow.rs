@@ -1,0 +1,969 @@
+//! Generic 3-verb MCP workflow driver (`op: prepare | next | finalize`) for `octos-office`.
+//!
+//! `octos-harness` owns only the domain-agnostic role-isolated execution loop (`workflow_run`),
+//! while `octos-office` owns the domain semantics for each office workflow kind (starting with
+//! `pptx_editable`, extensible to `xlsx_model` / `docx_report` with zero changes to Octos core).
+
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Component, Path};
+
+use eyre::{Context as _, Result, bail, eyre};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{pptx_bridge, pptx_packed};
+
+const META_PATH: &str = ".octos/office-workflow-meta.json";
+const PEER_BATCH_PATH: &str = ".octos/pptx-peer-batch.json";
+const DEFAULT_MAX_ROUNDS: u32 = 16;
+const DEFAULT_MAX_CALLS_PER_TURN: u32 = 80;
+const MODE_PACKED: &str = "packed";
+const MODE_AGENTIC: &str = "agentic";
+
+pub fn workflow_driver_definition() -> Value {
+    json!({
+        "name": "workflow_driver",
+        "description": "Generic multi-role workflow driver for octos-office. Supports workflow=\"pptx_editable\" for verified Maker/Reviewer/Arbitrator editable PPTX production. Driven by octos-harness `workflow_run` via op=prepare|next|finalize.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["op", "workflow"],
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": ["prepare", "next", "finalize"],
+                    "description": "Generic workflow lifecycle verb."
+                },
+                "workflow": {
+                    "type": "string",
+                    "enum": ["pptx_editable"],
+                    "description": "Domain workflow type."
+                },
+                "workflow_id": {
+                    "type": "string",
+                    "description": "Workflow run ID returned by op=prepare."
+                },
+                "coordinator": {
+                    "type": "string",
+                    "description": "Fallback coordinator identity if host env is unset."
+                },
+                "tool_prefix": {
+                    "type": "string",
+                    "description": "MCP tool name prefix used by the host (e.g. 'mcp__office__')."
+                },
+                "input": {
+                    "type": "object",
+                    "description": "Workflow-specific payload for op=prepare."
+                }
+            }
+        }
+    })
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PptxPageInput {
+    id: String,
+    reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    background: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inputs: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PptxPrepareInput {
+    pages: Vec<PptxPageInput>,
+    deliverable: String,
+    #[serde(default)]
+    instructions: String,
+    #[serde(default)]
+    min_score: Option<u8>,
+    #[serde(default)]
+    require_final_review: bool,
+    /// Execution mode: `"packed"` (default, fast single-turn multimodal packets
+    /// with pure-Rust build/render/QA execution) or `"agentic"` (multi-turn tool loop).
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+fn default_mode() -> String {
+    MODE_PACKED.to_string()
+}
+
+fn default_min_score() -> u8 {
+    95
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct WorkflowMeta {
+    workflow: String,
+    workflow_id: String,
+    coordinator: String,
+    deliverable: String,
+    require_final_review: bool,
+    tool_prefix: String,
+    pages: Vec<String>,
+    final_reviewer: String,
+    #[serde(default = "default_mode")]
+    mode: String,
+    #[serde(default)]
+    instructions: String,
+    #[serde(default = "default_min_score")]
+    min_score: u8,
+}
+
+pub fn call_workflow_driver(workspace: &Path, args: Value) -> Value {
+    match dispatch(workspace, args) {
+        Ok(val) => json!({
+            "content": [{ "type": "text", "text": serde_json::to_string(&val).unwrap_or_default() }],
+            "isError": false
+        }),
+        Err(err) => json!({
+            "content": [{ "type": "text", "text": format!("{err:#}") }],
+            "isError": true
+        }),
+    }
+}
+
+fn dispatch(workspace: &Path, args: Value) -> Result<Value> {
+    let op = args
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or_else(|| eyre!("workflow_driver requires string `op` (prepare|next|finalize)"))?;
+    let workflow = args
+        .get("workflow")
+        .and_then(Value::as_str)
+        .ok_or_else(|| eyre!("workflow_driver requires string `workflow`"))?;
+
+    match workflow {
+        "pptx_editable" => match op {
+            "prepare" => pptx_prepare(workspace, &args),
+            "next" => pptx_next(workspace, &args),
+            "finalize" => pptx_finalize(workspace, &args),
+            other => bail!("unsupported workflow_driver op `{other}`"),
+        },
+        other => bail!("unsupported workflow `{other}`; supported: pptx_editable"),
+    }
+}
+
+fn resolve_coordinator(args: &Value) -> Result<String> {
+    pptx_bridge::host_identity(None)
+        .or_else(|| {
+            args.get("coordinator")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .ok_or_else(|| {
+            eyre!("workflow_driver requires coordinator identity via host env or `coordinator`")
+        })
+}
+
+fn is_safe_relative(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.contains(['\\', ':'])
+        && Path::new(raw)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn hash_workspace_file(canon_root: &Path, rel: &str) -> Result<String> {
+    if !is_safe_relative(rel) {
+        bail!("path `{rel}` must be a clean workspace-relative path");
+    }
+    let full = canon_root.join(rel);
+    let canon = full
+        .canonicalize()
+        .wrap_err_with(|| format!("required workflow input `{rel}` does not exist"))?;
+    if !canon.starts_with(canon_root) || !canon.is_file() {
+        bail!("input `{rel}` must be a regular file inside the workspace");
+    }
+    let bytes = std::fs::read(&canon).wrap_err_with(|| format!("read `{rel}`"))?;
+    Ok(sha256_hex(&bytes))
+}
+
+fn pptx_prepare(workspace: &Path, args: &Value) -> Result<Value> {
+    let coordinator = resolve_coordinator(args)?;
+    let tool_prefix = args
+        .get("tool_prefix")
+        .and_then(Value::as_str)
+        .unwrap_or("mcp__office__")
+        .to_string();
+    let raw_input = args
+        .get("input")
+        .cloned()
+        .ok_or_else(|| eyre!("op=prepare requires `input` object"))?;
+    let req: PptxPrepareInput =
+        serde_json::from_value(raw_input).wrap_err("invalid pptx_editable prepare input")?;
+
+    if !is_safe_relative(&req.deliverable)
+        || Path::new(&req.deliverable).starts_with(".octos")
+        || !req.deliverable.to_ascii_lowercase().ends_with(".pptx")
+    {
+        bail!("deliverable must be a workspace-relative .pptx path outside .octos");
+    }
+    if req.pages.is_empty() || req.min_score.is_some_and(|s| s > 100) {
+        bail!("pages must be non-empty and min_score <= 100");
+    }
+
+    let canon_root = workspace
+        .canonicalize()
+        .wrap_err("canonicalize workspace")?;
+    let mut seen_ids = HashSet::new();
+    for page in &req.pages {
+        if page.id.is_empty()
+            || page.id.len() > 64
+            || !page
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || !seen_ids.insert(page.id.to_ascii_lowercase())
+        {
+            bail!("invalid or duplicate page id `{}`", page.id);
+        }
+    }
+
+    let run = sha256_hex(
+        serde_json::to_vec(&json!([
+            "pptx_editable",
+            &coordinator,
+            canon_root.to_string_lossy(),
+            &req.deliverable
+        ]))?
+        .as_slice(),
+    );
+    let short = &run[..16];
+
+    let mode = match req.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some(MODE_PACKED) => MODE_PACKED.to_string(),
+        Some(MODE_AGENTIC) => MODE_AGENTIC.to_string(),
+        Some(other) => bail!("unsupported mode `{other}`; supported: packed, agentic"),
+    };
+    let min_score = req.min_score.unwrap_or(95);
+
+    let mut rows = Vec::with_capacity(req.pages.len());
+    let mut page_ids = Vec::with_capacity(req.pages.len());
+    let mut first_reviewer = String::new();
+    let mut page_hashes: Vec<(String, Option<(String, String)>)> =
+        Vec::with_capacity(req.pages.len());
+
+    for page in &req.pages {
+        let mut unique_paths = BTreeSet::new();
+        unique_paths.insert(page.reference.as_str());
+        if let Some(bg) = page.background.as_deref() {
+            unique_paths.insert(bg);
+        }
+        for extra in &page.inputs {
+            unique_paths.insert(extra.as_str());
+        }
+
+        let mut pinned_inputs = Vec::with_capacity(unique_paths.len());
+        for path in unique_paths {
+            if path == req.deliverable {
+                bail!("input `{path}` cannot equal deliverable");
+            }
+            let sha = hash_workspace_file(&canon_root, path)?;
+            pinned_inputs.push(json!({
+                "path": path,
+                "sha256": sha,
+                "required": true
+            }));
+        }
+
+        let bound_file = |p: &str| -> Result<Value> {
+            let entry = pinned_inputs
+                .iter()
+                .find(|v| v["path"].as_str() == Some(p))
+                .ok_or_else(|| eyre!("missing hash binding for `{p}`"))?;
+            Ok(json!({ "path": p, "sha256": entry["sha256"] }))
+        };
+
+        let ref_bound = bound_file(&page.reference)?;
+        let ref_sha = ref_bound["sha256"].as_str().unwrap_or("").to_string();
+        let bg_pair = match &page.background {
+            Some(bg) => {
+                let b = bound_file(bg)?;
+                Some((bg.clone(), b["sha256"].as_str().unwrap_or("").to_string()))
+            }
+            None => None,
+        };
+        page_hashes.push((ref_sha, bg_pair));
+
+        let maker = format!("session:wf-{short}-{}-maker", page.id);
+        let reviewer = format!("session:wf-{short}-{}-reviewer", page.id);
+        if first_reviewer.is_empty() {
+            first_reviewer = reviewer.clone();
+        }
+        let base = format!(".octos/page-work/{short}/{}", page.id);
+        let mut row = json!({
+            "id": page.id,
+            "reference": ref_bound,
+            "inputs": pinned_inputs,
+            "maker_session": maker,
+            "reviewer_session": reviewer,
+            "candidate": format!("{base}/candidate.json"),
+            "review": format!("{base}/review.json")
+        });
+        if let Some(bg) = &page.background {
+            row["approved_background"] = bound_file(bg)?;
+        }
+        rows.push(row);
+        page_ids.push(page.id.clone());
+    }
+
+    let mut plan = json!({
+        "schema_version": 2,
+        "coordinator_session": coordinator,
+        "pages": rows,
+        "shared_brief": req.instructions,
+        "min_score": min_score,
+        "rubric": {
+            "content": 20,
+            "editability": 20,
+            "typography": 20,
+            "readability": 15,
+            "fidelity": 15,
+            "sources": 10
+        }
+    });
+    if req.require_final_review {
+        plan["require_final_review"] = json!(true);
+    }
+
+    let mut prepare_req = json!({
+        "action": "page_workflow_prepare",
+        "task_id": run,
+        "stagnant_attempts": 2,
+        "deliverables": [req.deliverable],
+        "page_plan": plan
+    });
+    if req.pages.len() == 1 {
+        let page_id = &req.pages[0].id;
+        prepare_req["arbiter_agent"] = json!(format!("session:wf-{short}-{page_id}-arbiter"));
+    }
+
+    let prepared = pptx_bridge::run_pptx_tool(workspace, prepare_req, Some(&coordinator))?;
+    if prepared["tool_success"] == false {
+        bail!("page_workflow_prepare failed: {prepared}");
+    }
+
+    if mode == MODE_PACKED {
+        let prep_specs: Vec<pptx_packed::PagePrepareSpec<'_>> = req
+            .pages
+            .iter()
+            .zip(page_hashes.iter())
+            .map(|(page, (ref_sha, bg_pair))| pptx_packed::PagePrepareSpec {
+                id: &page.id,
+                reference: &page.reference,
+                ref_sha256: ref_sha,
+                background: bg_pair.as_ref().map(|(p, s)| (p.as_str(), s.as_str())),
+                inputs: &page.inputs,
+            })
+            .collect();
+        pptx_packed::prepare_pages(&canon_root, short, &coordinator, &prep_specs)?;
+    }
+
+    let meta = WorkflowMeta {
+        workflow: "pptx_editable".into(),
+        workflow_id: run.clone(),
+        coordinator,
+        deliverable: req.deliverable.clone(),
+        require_final_review: req.require_final_review,
+        tool_prefix,
+        pages: page_ids.clone(),
+        final_reviewer: first_reviewer,
+        mode: mode.clone(),
+        instructions: req.instructions,
+        min_score,
+    };
+    let meta_full = canon_root.join(META_PATH);
+    if let Some(parent) = meta_full.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&meta_full, serde_json::to_vec_pretty(&meta)?)?;
+
+    Ok(json!({
+        "workflow_id": run,
+        "status": "ready",
+        "mode": mode,
+        "deliverable": req.deliverable,
+        "items": page_ids,
+        "max_rounds": DEFAULT_MAX_ROUNDS,
+        "max_calls_per_turn": if mode == MODE_PACKED { 1 } else { DEFAULT_MAX_CALLS_PER_TURN }
+    }))
+}
+
+fn load_meta(workspace: &Path) -> Result<WorkflowMeta> {
+    let path = workspace.join(META_PATH);
+    let raw = std::fs::read(&path)
+        .wrap_err_with(|| format!("missing workflow metadata at {}", path.display()))?;
+    serde_json::from_slice(&raw).wrap_err("parse office-workflow-meta.json")
+}
+
+fn pptx_next(workspace: &Path, args: &Value) -> Result<Value> {
+    let meta = load_meta(workspace)?;
+    let coordinator = resolve_coordinator(args).unwrap_or_else(|_| meta.coordinator.clone());
+    let tool_prefix = args
+        .get("tool_prefix")
+        .and_then(Value::as_str)
+        .unwrap_or(&meta.tool_prefix);
+    let pptx_tool_name = format!("{tool_prefix}pptx_tool");
+    let short_id = &meta.workflow_id[..meta.workflow_id.len().min(16)];
+
+    let mut assignments = pptx_bridge::run_pptx_tool(
+        workspace,
+        json!({ "action": "page_assignments" }),
+        Some(&coordinator),
+    )?;
+    let batch_path = workspace.join(PEER_BATCH_PATH);
+    let mut batch: Value = serde_json::from_slice(&std::fs::read(&batch_path)?)
+        .wrap_err("read .octos/pptx-peer-batch.json")?;
+    let mut raw_jobs = batch["jobs"].as_array().cloned().unwrap_or_default();
+
+    if meta.mode == MODE_PACKED
+        && pptx_packed::consume_completed_replies(workspace, short_id, &raw_jobs)?
+    {
+        assignments = pptx_bridge::run_pptx_tool(
+            workspace,
+            json!({ "action": "page_assignments" }),
+            Some(&coordinator),
+        )?;
+        batch = serde_json::from_slice(&std::fs::read(&batch_path)?)
+            .wrap_err("read updated .octos/pptx-peer-batch.json")?;
+        raw_jobs = batch["jobs"].as_array().cloned().unwrap_or_default();
+    }
+
+    let gate = pptx_bridge::run_pptx_tool(
+        workspace,
+        json!({ "action": "page_gate" }),
+        Some(&coordinator),
+    )?;
+
+    let allowed_tools = json!([
+        "read_file",
+        "write_file",
+        "edit_file",
+        "apply_patch",
+        "search",
+        pptx_tool_name
+    ]);
+
+    let mut jobs = if meta.mode == MODE_PACKED {
+        pptx_packed::build_packed_jobs(
+            workspace,
+            short_id,
+            &meta.instructions,
+            meta.min_score,
+            &raw_jobs,
+        )?
+    } else {
+        let mut out = Vec::with_capacity(raw_jobs.len());
+        for job in raw_jobs {
+            let page = job["page"].as_str().unwrap_or("").to_string();
+            let phase = job["phase"].as_str().unwrap_or("").to_string();
+            let peer = job["peer"].as_str().unwrap_or("").to_string();
+            let message = job["message"].as_str().unwrap_or("");
+            let cand_sha = job["candidate_sha256"].as_str().unwrap_or("-");
+            let rev_sha = job["review_sha256"].as_str().unwrap_or("-");
+            let role = match phase.as_str() {
+                "make" | "repair" => "maker",
+                "review" => "reviewer",
+                "arbitrate" => "arbiter",
+                other => other,
+            };
+            // Serialize only jobs targeting the exact same peer identity (e.g. an arbiter
+            // that shares a reviewer's identity); distinct page reviewers run in parallel.
+            let serial_group = Some(peer.clone());
+            let adapted_prompt = format!(
+                "[Octos Workflow Runtime]\n\
+                - Call `{pptx_tool_name}` for all PPTX actions (your host role identity is already bound automatically).\n\
+                - The workflow runner automatically routes the next phase once you complete your action (`cycle` with `publish_candidate: true` / `page_publish` for maker/repair; `page_review_submit` for reviewer; `page_repair_decide` for arbiter). Do NOT look for or call `peer_publish` — finish immediately with a concise summary once the action succeeds.\n\
+                - Fast low-turn discipline: `cycle` (width 1376) auto-attaches compact `review-overview.jpg`; use `review_sheet` (with `.jpg` output and normalized 0..1 boxes) to inspect suspect regions in 1–2 batched calls rather than opening multi-MB PNGs one by one; batch all edits in one `patch` + `cycle`.\n\n\
+                {message}"
+            );
+            out.push(json!({
+                "item": page,
+                "phase": phase,
+                "role": role,
+                "identity": peer,
+                "serial_group": serial_group,
+                "prompt": adapted_prompt,
+                "allowed_tools": allowed_tools,
+                "max_model_calls": DEFAULT_MAX_CALLS_PER_TURN,
+                "state_key": format!("{phase}:{cand_sha}:{rev_sha}")
+            }));
+        }
+        out
+    };
+
+    let all_complete = gate["pages"]
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty() && rows.iter().all(|r| r["work_stage"] == "complete"));
+
+    if all_complete && jobs.is_empty() {
+        if meta.require_final_review {
+            // Check if final assembly + independent review are already recorded.
+            let assembled = pptx_bridge::run_pptx_tool(
+                workspace,
+                json!({ "action": "page_assemble", "output": meta.deliverable }),
+                Some(&coordinator),
+            )?;
+            let receipt_path = assembled["receipt"]["path"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let render_dir = final_render_dir(&meta.deliverable);
+            let render_receipt_path = format!("{render_dir}/render.json");
+            if !workspace.join(&render_receipt_path).is_file() {
+                let _ = pptx_bridge::run_pptx_tool(
+                    workspace,
+                    json!({
+                        "action": "render",
+                        "input": meta.deliverable,
+                        "assembly": receipt_path,
+                        "output": render_dir,
+                        "width": 1376
+                    }),
+                    Some(&coordinator),
+                )?;
+            }
+            let status = pptx_bridge::run_pptx_tool(
+                workspace,
+                json!({ "action": "evidence_status" }),
+                Some(&coordinator),
+            )?;
+            let already_reviewed = status["assembled_review_accepted"] == true;
+            if !already_reviewed {
+                let prompt = format!(
+                    "[Octos Workflow Runtime — Independent Final Deck Review]\n\
+                    - Call `{pptx_tool_name}` with your bound independent reviewer identity.\n\
+                    - Inspect the assembled deck `{}` and its rendered slides in `{render_dir}` (receipt `{render_receipt_path}`) using `review_sheet`.\n\
+                    - Submit your final verdict using `assembly_review_submit` referencing assembly receipt `{receipt_path}` and render receipt `{render_receipt_path}`, then finish immediately.",
+                    meta.deliverable
+                );
+                jobs.push(json!({
+                    "item": "__final_deck__",
+                    "phase": "final_review",
+                    "role": "final_reviewer",
+                    "identity": meta.final_reviewer,
+                    "serial_group": "reviewer",
+                    "prompt": prompt,
+                    "allowed_tools": allowed_tools,
+                    "max_model_calls": 20,
+                    "state_key": format!("final_review:{receipt_path}")
+                }));
+                return Ok(json!({
+                    "done": false,
+                    "blocked": false,
+                    "jobs": jobs,
+                    "summary": gate
+                }));
+            }
+        }
+        return Ok(json!({
+            "done": true,
+            "blocked": false,
+            "jobs": [],
+            "summary": gate
+        }));
+    }
+
+    let blocked = jobs.is_empty() && !all_complete;
+    Ok(json!({
+        "done": false,
+        "blocked": blocked,
+        "jobs": jobs,
+        "specialist_pages": assignments["specialist_pages"],
+        "summary": gate
+    }))
+}
+
+fn final_render_dir(deliverable: &str) -> String {
+    let stem = Path::new(deliverable)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("deck");
+    match Path::new(deliverable).parent() {
+        Some(p) if !p.as_os_str().is_empty() => format!("{}/{stem}-rendered", p.to_string_lossy()),
+        _ => format!("{stem}-rendered"),
+    }
+}
+
+fn pptx_finalize(workspace: &Path, args: &Value) -> Result<Value> {
+    let meta = load_meta(workspace)?;
+    let coordinator = resolve_coordinator(args).unwrap_or_else(|_| meta.coordinator.clone());
+
+    let assembled = pptx_bridge::run_pptx_tool(
+        workspace,
+        json!({ "action": "page_assemble", "output": meta.deliverable }),
+        Some(&coordinator),
+    )?;
+    let receipt_path = assembled["receipt"]["path"]
+        .as_str()
+        .ok_or_else(|| eyre!("page_assemble did not return receipt.path: {assembled}"))?
+        .to_string();
+
+    let render_dir = final_render_dir(&meta.deliverable);
+    let render_receipt_path = format!("{render_dir}/render.json");
+    let renders = if workspace.join(&render_receipt_path).is_file() {
+        serde_json::from_slice(&std::fs::read(workspace.join(&render_receipt_path))?)?
+    } else {
+        pptx_bridge::run_pptx_tool(
+            workspace,
+            json!({
+                "action": "render",
+                "input": meta.deliverable,
+                "assembly": receipt_path,
+                "output": render_dir,
+                "width": 1376
+            }),
+            Some(&coordinator),
+        )?
+    };
+
+    let qa_path = format!(
+        ".octos/assembled-qa-{}.json",
+        &meta.workflow_id[..meta.workflow_id.len().min(12)]
+    );
+    let evidence = if !meta.require_final_review {
+        Some(
+            pptx_bridge::run_pptx_tool(
+                workspace,
+                json!({
+                    "action": "evidence_assembled",
+                    "assembly": receipt_path,
+                    "qa": qa_path
+                }),
+                Some(&coordinator),
+            )
+            .unwrap_or_else(|e| json!({ "error": format!("{e:#}") })),
+        )
+    } else {
+        None
+    };
+
+    let gate = pptx_bridge::run_pptx_tool(
+        workspace,
+        json!({ "action": "page_gate" }),
+        Some(&coordinator),
+    )?;
+
+    Ok(json!({
+        "status": "assembled",
+        "workflow_id": meta.workflow_id,
+        "deliverable": meta.deliverable,
+        "assembly": assembled,
+        "renders": renders,
+        "evidence": evidence,
+        "summary": gate
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgb, RgbImage};
+
+    #[test]
+    fn pptx_workflow_driver_agentic_mode_emits_tool_enabled_maker_job() {
+        let dir =
+            std::env::temp_dir().join(format!("octos-office-wf-agentic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ref_img = dir.join("ref.png");
+        let bg_img = dir.join("bg.png");
+        RgbImage::from_pixel(320, 180, Rgb([245, 242, 236]))
+            .save(&ref_img)
+            .unwrap();
+        RgbImage::from_pixel(320, 180, Rgb([245, 242, 236]))
+            .save(&bg_img)
+            .unwrap();
+
+        let prep = call_workflow_driver(
+            &dir,
+            json!({
+                "op": "prepare",
+                "workflow": "pptx_editable",
+                "coordinator": "session:test-coord",
+                "tool_prefix": "mcp__office__",
+                "input": {
+                    "mode": "agentic",
+                    "pages": [{
+                        "id": "P01",
+                        "reference": "ref.png",
+                        "background": "bg.png"
+                    }],
+                    "deliverable": "out/deck.pptx",
+                    "instructions": "Keep exact title."
+                }
+            }),
+        );
+        assert_eq!(prep["isError"], false, "prepare failed: {prep}");
+        let prep_val: Value =
+            serde_json::from_str(prep["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(prep_val["status"], "ready");
+        assert_eq!(prep_val["mode"], "agentic");
+        assert_eq!(prep_val["items"], json!(["P01"]));
+
+        let next = call_workflow_driver(
+            &dir,
+            json!({
+                "op": "next",
+                "workflow": "pptx_editable",
+                "coordinator": "session:test-coord",
+                "tool_prefix": "mcp__office__",
+                "workflow_id": prep_val["workflow_id"]
+            }),
+        );
+        assert_eq!(next["isError"], false, "next failed: {next}");
+        let next_val: Value =
+            serde_json::from_str(next["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(next_val["done"], false);
+        assert_eq!(next_val["blocked"], false);
+        let jobs = next_val["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0]["item"], "P01");
+        assert_eq!(jobs[0]["phase"], "make");
+        assert_eq!(jobs[0]["role"], "maker");
+        assert!(
+            jobs[0]["allowed_tools"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("mcp__office__pptx_tool"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pptx_workflow_driver_packed_mode_runs_full_make_reject_arbitrate_repair_accept_finalize() {
+        let dir =
+            std::env::temp_dir().join(format!("octos-office-wf-packed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        RgbImage::from_pixel(640, 360, Rgb([245, 242, 236]))
+            .save(dir.join("ref.png"))
+            .unwrap();
+        RgbImage::from_pixel(640, 360, Rgb([245, 242, 236]))
+            .save(dir.join("bg.png"))
+            .unwrap();
+        std::fs::write(
+            dir.join("copy.json"),
+            serde_json::to_vec(&json!({ "P01": { "title": "Hello Packed" } })).unwrap(),
+        )
+        .unwrap();
+
+        let call_driver = |payload: Value| -> Value {
+            let res = call_workflow_driver(&dir, payload);
+            assert_eq!(res["isError"], false, "driver error: {res}");
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // 1. Prepare (default mode = packed)
+        let prep = call_driver(json!({
+            "op": "prepare",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "tool_prefix": "mcp__office__",
+            "input": {
+                "pages": [{
+                    "id": "P01",
+                    "reference": "ref.png",
+                    "background": "bg.png",
+                    "inputs": ["copy.json"]
+                }],
+                "deliverable": "out/deck.pptx",
+                "instructions": "Keep exact title."
+            }
+        }));
+        assert_eq!(prep["mode"], "packed");
+        let wf_id = prep["workflow_id"].as_str().unwrap().to_string();
+
+        // 2. Next -> packed single-turn Maker job
+        let n1 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        let j1 = &n1["jobs"][0];
+        assert_eq!(j1["phase"], "make");
+        assert_eq!(j1["fresh_session"], true);
+        assert_eq!(j1["allowed_tools"], json!([]));
+        assert_eq!(j1["max_model_calls"], 1);
+        assert_eq!(j1["attachments"].as_array().unwrap().len(), 2);
+        let maker_out = j1["output_path"].as_str().unwrap();
+
+        // Feed Maker JSON reply -> Next runs real DeckCraft cycle and advances to Review
+        std::fs::write(
+            dir.join(maker_out),
+            serde_json::to_string(&json!({
+                "styles": {
+                    "title": { "font": "Noto Sans SC", "size_pt": 28, "color": "#1A1A1A", "bold": true }
+                },
+                "texts": [
+                    { "id": "t1", "style": "title", "text": "Hello Packed", "box": [40, 40, 480, 70] }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let n2 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        let j2 = &n2["jobs"][0];
+        assert_eq!(
+            j2["phase"], "review",
+            "expected review after cycle, got {n2}"
+        );
+        assert!(j2["attachments"].as_array().unwrap().len() >= 2);
+        let rev1_out = j2["output_path"].as_str().unwrap();
+
+        // 3. Feed Reviewer rejection (visible finding) -> Next routes to Arbitrate
+        std::fs::write(
+            dir.join(rev1_out),
+            serde_json::to_string(&json!({
+                "accepted": false,
+                "score": 88,
+                "component_scores": {
+                    "content": 20, "editability": 20, "typography": 16,
+                    "readability": 12, "fidelity": 10, "sources": 10
+                },
+                "critical_defects": [],
+                "open_required_findings": [{
+                    "id": "f-title-pos",
+                    "kind": "visible",
+                    "impact": "Title sits slightly too high",
+                    "box": [40, 40, 480, 70],
+                    "repair_intent": "Move title down slightly"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let n3 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        let j3 = &n3["jobs"][0];
+        assert_eq!(
+            j3["phase"], "arbitrate",
+            "expected arbitrate after visible rejection, got {n3}"
+        );
+        let arb_out = j3["output_path"].as_str().unwrap();
+
+        // 4. Feed Arbiter confirm -> Next routes to Repair
+        std::fs::write(
+            dir.join(arb_out),
+            serde_json::to_string(&json!({
+                "decision": "confirm",
+                "finding_observations": {
+                    "f-title-pos": "Confirmed title sits too high against reference."
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let n4 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        let j4 = &n4["jobs"][0];
+        assert_eq!(
+            j4["phase"], "repair",
+            "expected repair after arbiter confirm, got {n4}"
+        );
+        let rep_out = j4["output_path"].as_str().unwrap();
+
+        // 5. Feed Delta-Patch Repaired Maker JSON -> Next merges onto prev spec, runs cycle, routes to Review
+        std::fs::write(
+            dir.join(rep_out),
+            serde_json::to_string(&json!({
+                "upsert": [
+                    { "id": "t1", "box": [40, 60, 480, 70] }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let n5 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        let j5 = &n5["jobs"][0];
+        assert_eq!(
+            j5["phase"], "review",
+            "expected re-review after repair, got {n5}"
+        );
+        let rev2_out = j5["output_path"].as_str().unwrap();
+
+        // 6. Feed Reviewer acceptance -> Next returns done=true
+        std::fs::write(
+            dir.join(rev2_out),
+            serde_json::to_string(&json!({
+                "accepted": true,
+                "score": 98,
+                "component_scores": {
+                    "content": 20, "editability": 20, "typography": 19,
+                    "readability": 15, "fidelity": 14, "sources": 10
+                },
+                "critical_defects": [],
+                "open_required_findings": [],
+                "delivery_checks": {
+                    "copy": { "status": "pass", "basis": "Exact title verified." },
+                    "artwork": { "status": "pass", "basis": "Background unmodified." },
+                    "readability": { "status": "pass", "basis": "Clear and unclipped." },
+                    "editability": { "status": "pass", "basis": "Native text box verified." }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let n6 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        assert_eq!(
+            n6["done"], true,
+            "expected done=true after acceptance, got {n6}"
+        );
+
+        // 7. Finalize -> assembles and renders deliverable PPTX
+        let fin = call_driver(json!({
+            "op": "finalize",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        assert_eq!(fin["status"], "assembled");
+        assert!(dir.join("out/deck.pptx").is_file());
+        assert!(dir.join("out/deck-rendered/slide-001.png").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

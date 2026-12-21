@@ -3,7 +3,10 @@ mod fonts;
 mod mcp;
 mod ooxml;
 mod pptx;
+mod pptx_bridge;
+mod pptx_packed;
 mod read;
+mod workflow;
 mod xlsx;
 
 use std::path::PathBuf;
@@ -45,6 +48,12 @@ enum Command {
     Pack { input_dir: PathBuf, output: PathBuf },
     /// List system fonts discovered at runtime
     Fonts,
+    /// Run native DeckCraft PPTX tool via JSON stdin/stdout (CLI parity with octos-pptx)
+    #[command(name = "pptx-tool", alias = "pptx_tool")]
+    PptxTool,
+    /// Run the DeckCraft headless MCP server over stdio
+    #[command(name = "deckcraft-mcp")]
+    DeckcraftMcp,
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,6 +125,14 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::PptxTool => {
+            let code = pptx_bridge::run_pptx_cli(&workspace)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Command::DeckcraftMcp => pptx_bridge::run_deckcraft_mcp(&workspace),
     }
 }
 
@@ -137,7 +154,25 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
+
+        // Native DeckCraft PPTX doctor check via MCP
+        let r = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": {
+                    "name": "pptx_tool",
+                    "arguments": { "action": "doctor" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(r["result"]["isError"], false);
+        let doc_text = r["result"]["content"][0]["text"].as_str().unwrap();
+        let doc_json: serde_json::Value = serde_json::from_str(doc_text).unwrap();
+        assert_eq!(doc_json["runtime"], "rust");
+        assert_eq!(doc_json["python_required"], false);
+        assert_eq!(doc_json["libreoffice_required"], false);
 
         // DOCX generate + extract
         let r = srv
