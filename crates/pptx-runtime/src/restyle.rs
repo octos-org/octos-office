@@ -10,7 +10,7 @@
 
 use crate::{
     Context,
-    deck::{add_native_shape, alloc, blank, open, render_to},
+    deck::{add_native_shape, alloc, blank, open, render_to, render_to_pages},
     spec::NativeShape,
     string,
     vector_trace::{VectorizeSpec, trace_rgba_to_shapes},
@@ -63,6 +63,9 @@ pub struct RestyleSlideSpec {
     /// Optional solid background hex color (`#RRGGBB` or `RRGGBB`) when no background image is used.
     #[serde(default)]
     pub canvas_color: Option<String>,
+    /// When `true` and `background` is omitted, retain any full-slide picture background from the source slide.
+    #[serde(default)]
+    pub preserve_source_background: bool,
     /// Native DrawingML shapes (cards, bars, dividers, arrows, custom Bezier `path`, etc.).
     #[serde(default)]
     pub shapes: Vec<NativeShape>,
@@ -91,6 +94,9 @@ pub struct RestyleArtwork {
     /// Optional `[x, y, w, h]` crop in source image pixels.
     #[serde(default)]
     pub crop_px: Option<[u32; 4]>,
+    /// Optional `[x, y, w, h]` crop in slide points (mapped linearly to image pixels when `crop_px` is omitted).
+    #[serde(default)]
+    pub crop_pt: Option<[f64; 4]>,
     #[serde(default)]
     pub rotation: f64,
     #[serde(default)]
@@ -151,6 +157,8 @@ pub struct RestyleExtraText {
     pub italic: bool,
     #[serde(default = "default_font")]
     pub font: String,
+    #[serde(default)]
+    pub latin_font: Option<String>,
     #[serde(default = "default_align")]
     pub align: String,
     #[serde(default = "default_anchor")]
@@ -175,6 +183,37 @@ fn default_align() -> String {
 }
 fn default_anchor() -> String {
     "middle".into()
+}
+
+pub(crate) fn is_cjk_font_name(name: &str) -> bool {
+    let l = name.trim().to_ascii_lowercase();
+    l.contains("noto sans sc")
+        || l.contains("noto sans cjk")
+        || l.contains("source han")
+        || l.contains("pingfang")
+        || l.contains("yahei")
+        || l.contains("simhei")
+        || l.contains("simsun")
+        || l.contains("heiti")
+        || l.contains("songti")
+        || l.contains("kaiti")
+        || l.contains("wenkai")
+        || l.contains("biz ud")
+        || l.contains("shippori")
+        || l.contains("nanum")
+}
+
+fn fill_hex(fill: Option<&Fill>) -> Option<String> {
+    match fill {
+        Some(Fill::Solid { color }) => match color.base {
+            model::style::ColorBase::Rgb { rgb }
+            | model::style::ColorBase::System { last: rgb, .. } => {
+                Some(format!("{:02X}{:02X}{:02X}", rgb.r, rgb.g, rgb.b))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// `pptx_tool` action `"extract_manuscript"`: open an existing `.pptx` with DeckCraft
@@ -208,6 +247,11 @@ pub fn extract_manuscript(ctx: &Context, r: &Value) -> Result<Value> {
                 .as_ref()
                 .map(|x| ([x.x, x.y, x.w, x.h], x.rot))
                 .unwrap_or(([0.0, 0.0, 0.0, 0.0], 0.0));
+            let mut first_size: Option<f64> = None;
+            let mut first_color: Option<String> = None;
+            let mut first_bold: Option<bool> = None;
+            let mut first_latin: Option<String> = None;
+            let mut first_ea: Option<String> = None;
             let paras: Vec<Value> = tb
                 .paragraphs
                 .iter()
@@ -216,12 +260,32 @@ pub fn extract_manuscript(ctx: &Context, r: &Value) -> Result<Value> {
                         .runs
                         .iter()
                         .map(|run| {
+                            let col = fill_hex(run.props.fill.as_ref());
+                            if !run.text.trim().is_empty() {
+                                if first_size.is_none() {
+                                    first_size = run.props.size;
+                                }
+                                if first_color.is_none() {
+                                    first_color = col.clone();
+                                }
+                                if first_bold.is_none() {
+                                    first_bold = run.props.bold;
+                                }
+                                if first_latin.is_none() {
+                                    first_latin = run.props.font.clone();
+                                }
+                                if first_ea.is_none() {
+                                    first_ea = run.props.font_ea.clone();
+                                }
+                            }
                             json!({
                                 "text": run.text,
                                 "bold": run.props.bold,
                                 "italic": run.props.italic,
                                 "size_pt": run.props.size,
-                                "font": run.props.font
+                                "color": col,
+                                "font": run.props.font,
+                                "font_ea": run.props.font_ea
                             })
                         })
                         .collect();
@@ -237,16 +301,29 @@ pub fn extract_manuscript(ctx: &Context, r: &Value) -> Result<Value> {
                 "name": shape.name,
                 "box_pt": bx.map(|v| (v * 100.0).round() / 100.0),
                 "rotation": rot,
+                "size_pt": first_size.map(|v| (v * 10.0).round() / 10.0),
+                "color": first_color,
+                "bold": first_bold,
+                "latin_font": first_latin,
+                "font_ea": first_ea,
                 "text": full_text,
                 "paragraphs": paras
             }));
         }
+        let has_background_image = slide.shapes.iter().any(|shape| {
+            matches!(shape.kind, model::ShapeKind::Picture { .. })
+                && shape
+                    .xfrm
+                    .as_ref()
+                    .is_some_and(|x| x.w >= sw * 0.94 && x.h >= sh * 0.94)
+        });
         slides_out.push(json!({
             "slide_index": s_idx + 1,
             "name": slide.name,
             "shape_count": slide.shapes.len(),
             "text_shape_count": text_shapes.len(),
             "has_notes": !notes_text.trim().is_empty(),
+            "has_background_image": has_background_image,
             "notes": notes_text,
             "texts": text_shapes
         }));
@@ -255,6 +332,14 @@ pub fn extract_manuscript(ctx: &Context, r: &Value) -> Result<Value> {
     let renders = if let Some(rdir) = r.get("render_dir").and_then(Value::as_str) {
         let w = crate::deck::width(r).unwrap_or(1376);
         Some(render_to(ctx, &doc, &input_path, &ctx.path(rdir)?, w)?)
+    } else {
+        None
+    };
+
+    let blank_renders = if let Some(bdir) = r.get("blank_render_dir").and_then(Value::as_str) {
+        let w = crate::deck::width(r).unwrap_or(1376);
+        let bdoc = blank(&doc);
+        Some(render_to(ctx, &bdoc, &input_path, &ctx.path(bdir)?, w)?)
     } else {
         None
     };
@@ -269,7 +354,8 @@ pub fn extract_manuscript(ctx: &Context, r: &Value) -> Result<Value> {
         "total_text_shapes": total_text_shapes,
         "notes_slides": notes_slides,
         "slides": slides_out,
-        "renders": renders
+        "renders": renders,
+        "blank_renders": blank_renders
     });
 
     if let Some(out_rel) = r.get("output").and_then(Value::as_str) {
@@ -412,6 +498,18 @@ pub fn restyle(ctx: &Context, r: &Value) -> Result<Value> {
                 let w = cw.min(img.width() - x0).max(1);
                 let h = ch.min(img.height() - y0).max(1);
                 img.crop_imm(x0, y0, w, h)
+            } else if let Some([px, py, pw, ph]) = art.crop_pt {
+                let sx = f64::from(img.width()) / doc.slide_size.width.max(1.0);
+                let sy = f64::from(img.height()) / doc.slide_size.height.max(1.0);
+                let x0 = ((px * sx).floor().max(0.0) as u32).min(img.width().saturating_sub(1));
+                let y0 = ((py * sy).floor().max(0.0) as u32).min(img.height().saturating_sub(1));
+                let w = ((pw * sx).ceil().max(1.0) as u32)
+                    .min(img.width() - x0)
+                    .max(1);
+                let h = ((ph * sy).ceil().max(1.0) as u32)
+                    .min(img.height() - y0)
+                    .max(1);
+                img.crop_imm(x0, y0, w, h)
             } else {
                 img
             };
@@ -485,6 +583,20 @@ pub fn restyle(ctx: &Context, r: &Value) -> Result<Value> {
                 },
                 ..Default::default()
             });
+        } else if sspec.preserve_source_background {
+            for orig in &orig_shapes {
+                if matches!(orig.kind, model::ShapeKind::Picture { .. })
+                    && orig
+                        .xfrm
+                        .as_ref()
+                        .is_some_and(|x| x.w >= slide_w * 0.94 && x.h >= slide_h * 0.94)
+                {
+                    let mut bg_sh = orig.clone();
+                    bg_sh.id = ShapeId(alloc(&mut doc)?);
+                    new_slide.shapes.push(bg_sh);
+                    break;
+                }
+            }
         }
 
         // Paint shapes and artwork sorted by z-order.
@@ -585,12 +697,24 @@ pub fn restyle(ctx: &Context, r: &Value) -> Result<Value> {
 
     let renders = if let Some(rdir) = r.get("render_dir").and_then(Value::as_str) {
         let w = crate::deck::width(r).unwrap_or(1376);
-        Some(render_to(
+        let render_pages: Option<Vec<usize>> = r
+            .get("render_pages")
+            .or_else(|| r.get("page_numbers"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_u64)
+                    .map(|n| n as usize)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty());
+        Some(render_to_pages(
             ctx,
             &verified_doc,
             &out_path,
             &ctx.path(rdir)?,
             w,
+            render_pages.as_deref(),
         )?)
     } else {
         None
@@ -663,7 +787,7 @@ fn apply_restyle_to_text_shape(
                 "bottom" => Anchor::Bottom,
                 _ => Anchor::Middle,
             }),
-            wrap: Some(tp.wrap.unwrap_or(false)),
+            wrap: Some(tp.wrap.unwrap_or(true)),
             autofit: Some(AutoFit::None),
             ..Default::default()
         };
@@ -702,11 +826,33 @@ fn apply_restyle_to_text_shape(
                 {
                     run.props.fill = Some(Fill::solid(ColorRef::rgb(c)));
                 }
+                if let Some(lf) = &tp.latin_font {
+                    run.props.font = Some(lf.clone());
+                }
                 if let Some(f) = &tp.font {
-                    let latin = tp.latin_font.as_deref().unwrap_or(f.as_str());
-                    run.props.font = Some(latin.to_string());
-                    run.props.font_ea = Some(f.clone());
-                    run.props.font_cs = Some(f.clone());
+                    if is_cjk_font_name(f) {
+                        if tp.latin_font.is_none() {
+                            let keep_existing_latin =
+                                run.props.font.as_deref().is_some_and(|cur| {
+                                    !cur.trim().is_empty() && !is_cjk_font_name(cur)
+                                });
+                            if !keep_existing_latin {
+                                run.props.font = Some("Inter".to_string());
+                            }
+                        }
+                        run.props.font_ea = Some(f.clone());
+                        run.props.font_cs = Some(f.clone());
+                    } else {
+                        if tp.latin_font.is_none() {
+                            run.props.font = Some(f.clone());
+                        }
+                        if run.props.font_ea.is_none() {
+                            run.props.font_ea = Some("Noto Sans SC".to_string());
+                        }
+                        if run.props.font_cs.is_none() {
+                            run.props.font_cs = Some("Noto Sans SC".to_string());
+                        }
+                    }
                 }
             }
         }
@@ -743,8 +889,15 @@ fn build_extra_text_shape(
         autofit: Some(AutoFit::None),
         ..Default::default()
     };
+    let latin = et.latin_font.clone().unwrap_or_else(|| {
+        if is_cjk_font_name(&et.font) {
+            "Inter".to_string()
+        } else {
+            et.font.clone()
+        }
+    });
     let rprops = model::text::RunProps {
-        font: Some(et.font.clone()),
+        font: Some(latin),
         font_ea: Some(et.font.clone()),
         font_cs: Some(et.font.clone()),
         size: Some(et.size_pt.clamp(5.0, 200.0)),
