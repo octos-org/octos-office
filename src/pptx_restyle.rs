@@ -7,7 +7,7 @@
 //! preserving 100% of source paragraphs/runs and speaker notes with zero PowerPoint
 //! or LibreOffice dependency.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -21,12 +21,14 @@ const PREVIEW_WIDTH: u32 = 1376;
 const MAX_TURNS: u32 = 3;
 const MAX_ATTEMPTS: u32 = 5;
 const MAX_ERROR_CHARS: usize = 2000;
+const MAX_NEXT_JOBS_BYTES: usize = 180_000;
 
 const RESTYLE_SYSTEM_PROMPT: &str = "\
 You are an editorial presentation designer & engineer restyling an existing PowerPoint deck directly on the pure-Rust DeckCraft + VectorCraft engine.\n\
-Keep internal reasoning concise and decisive (under 300 words — round coordinates to the nearest 2pt) and output ONLY one valid JSON object with no markdown fences.\n\
+Keep internal reasoning brief and decisive (under 150 words — round coordinates to the nearest 2pt, NEVER re-verify every coordinate one by one; on polish turns spend at most 3 short bullets and immediately reply {\"done\":true} if clean) and output ONLY one valid JSON object with no markdown fences.\n\
 Typography rule: ALWAYS pair crisp geometric `latin_font: \"Inter\"` (for English words, acronyms, KPI numbers, symbols) with `font: \"Noto Sans SC\"` (for Chinese characters) — never render Latin/numbers in a CJK font.\n\
 Visual craft rule: favor editorial restraint, generous whitespace, and hairline (`0.75pt`) dividers over heavy bordered white cards. When a replacement `background` plate is supplied, NEVER paint opaque cards or `canvas_color` over its paper grain or line-art illustrations — align transparent text and native vector data marks cleanly around the plate. When NO background plate is supplied, preserve intricate hardware/engineering line-art from the source slide via `artwork` (`image` + `crop_pt` + optional `vectorize: true`) instead of approximating detailed illustrations with crude empty rectangles.\n\
+Token-budget rule: NEVER emit >30 repetitive micro-shapes (dot/rating matrices, tiled cells) individually — use ONE shape with `repeat` (`{\"cols\":5,\"dx\":12,\"filled\":4,\"empty_color\":\"none\",\"empty_border_color\":\"9E978E\"}`).\n\
 Every non-empty source text shape (`shape_index`) MUST be preserved verbatim. Speaker notes are preserved automatically.";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -251,6 +253,7 @@ fn expected_reply_path(short_id: &str, page_id: &str, attempts: u32) -> String {
 }
 
 /// Phase A + B of `workflow_driver(op="next")` for `workflow = "pptx_restyle"`.
+#[allow(clippy::too_many_arguments)]
 pub fn step_restyle(
     workspace: &Path,
     short_id: &str,
@@ -258,6 +261,9 @@ pub fn step_restyle(
     page_ids: &[String],
     shared_brief: &str,
     effort: &str,
+    temperature: f64,
+    limit: Option<usize>,
+    exclude_items: &HashSet<String>,
 ) -> Result<Value> {
     let mut pending: Vec<(String, RestylePageState, String)> = Vec::new();
     for pid in page_ids {
@@ -301,6 +307,9 @@ pub fn step_restyle(
     }
 
     let mut jobs = Vec::new();
+    let mut jobs_bytes = 0usize;
+    let mut excluded_unfinished = 0usize;
+    let mut has_more = false;
     let mut summaries = Vec::with_capacity(page_ids.len());
     let mut all_done = true;
 
@@ -324,6 +333,14 @@ pub fn step_restyle(
             continue;
         }
         all_done = false;
+        if exclude_items.contains(pid.as_str()) {
+            excluded_unfinished += 1;
+            continue;
+        }
+        if limit.is_some_and(|max| jobs.len() >= max) {
+            has_more = true;
+            continue;
+        }
         let prep = load_prep(workspace, short_id, pid)?;
         let phase = match state.turn {
             0 => "build",
@@ -332,7 +349,7 @@ pub fn step_restyle(
         };
         let (attachments, prompt) =
             build_restyle_prompt(workspace, &prep, &state, phase, shared_brief);
-        jobs.push(json!({
+        let job = json!({
             "item": pid,
             "phase": phase,
             "role": "author",
@@ -345,15 +362,24 @@ pub fn step_restyle(
             "max_model_calls": 1,
             "fresh_session": true,
             "effort": effort,
+            "temperature": temperature,
             "max_output_tokens": 16384u32,
             "output_path": expected_reply_path(short_id, pid, state.attempts),
             "state_key": format!("restyle:{pid}:{phase}:a{}", state.attempts)
-        }));
+        });
+        let est_bytes = serde_json::to_string(&job).map_or(0, |s| s.len());
+        if !jobs.is_empty() && jobs_bytes + est_bytes > MAX_NEXT_JOBS_BYTES {
+            has_more = true;
+            continue;
+        }
+        jobs_bytes += est_bytes;
+        jobs.push(job);
     }
 
     Ok(json!({
         "done": all_done,
-        "blocked": !all_done && jobs.is_empty(),
+        "blocked": !all_done && jobs.is_empty() && excluded_unfinished == 0,
+        "has_more": has_more,
         "jobs": jobs,
         "summary": {
             "workflow": "pptx_restyle",
@@ -734,12 +760,13 @@ fn normalize_slide_spec(workspace: &Path, prep: &RestylePagePrep, author: &Value
         out.insert("preserve_source_background".into(), json!(true));
     }
 
-    // Sanitize native shapes against `NativeShape`'s strict schema so stray model keys
-    // (e.g. `radius`, `opacity`, `label`, `type`) or out-of-range boxes never abort a build.
+    // Sanitize native shapes against `NativeShape`'s strict schema (with pure-Rust `repeat`
+    // expansion) so stray model keys or out-of-range boxes never abort a build.
     let mut used_shape_ids = BTreeSet::new();
     let mut clean_shapes = Vec::new();
     if let Some(shapes) = author.get("shapes").and_then(Value::as_array) {
-        for (idx, sval) in shapes.iter().enumerate() {
+        let expanded = pptx_direct::expand_repeated_shapes(shapes);
+        for (idx, sval) in expanded.iter().enumerate() {
             let Some(sobj) = sval.as_object() else {
                 continue;
             };
@@ -1375,7 +1402,7 @@ fn build_restyle_prompt(
             {{\n\
               \"canvas_color\":\"F2F0ED\",\n\
               \"upsert_texts\":[{{\"shape_index\":0,\"box\":[x,y,w,h],\"size_pt\":24,\"color\":\"352F2D\",\"emphasis_color\":\"86534A\",\"bold\":true,\"align\":\"left\",\"wrap\":true,\"latin_font\":\"Inter\",\"font\":\"Noto Sans SC\"}}],\n\
-              \"shapes\":[{{\"id\":\"rule1\",\"preset\":\"rect\",\"box\":[24,62,912,0.75],\"color\":\"ACA198\",\"z\":-10}}],\n\
+              \"shapes\":[{{\"id\":\"rule1\",\"preset\":\"rect\",\"box\":[24,62,912,0.75],\"color\":\"ACA198\",\"z\":-10}},{{\"id\":\"dots1\",\"preset\":\"ellipse\",\"box\":[420,210,9,9],\"color\":\"2D5A7B\",\"repeat\":{{\"cols\":5,\"dx\":14,\"filled\":4,\"empty_color\":\"none\",\"empty_border_color\":\"9E978E\"}}}}],\n\
               \"artwork\":[{{\"id\":\"icon1\",\"image\":\"{}\",\"box\":[x,y,w,h],\"crop_pt\":[x,y,w,h],\"vectorize\":true}}]\n\
             }}\n",
             prep.slide_index, prep.page_id, prep.source_pptx, prep.source_png
@@ -1385,7 +1412,7 @@ fn build_restyle_prompt(
             "Task: Self-review and polish restyled slide {} (`{}`) ({phase}).\n\
             {legend}\n\
             Slide size: `{sw} × {sh}` points.\n\
-            Compare Image (2) against Image (1), fix any alignment/overlap/clipping or QA `hard_issues`. If clean, reply ONLY `{{\"done\":true}}`; otherwise emit ONE compact delta patch (`upsert_texts`, `upsert_shapes`, `remove_shapes`, `upsert_artwork`, `remove_artwork`).\n",
+            Compare Image (2) against Image (1), fix any alignment/overlap/clipping or QA `hard_issues`. Spend at most 3 short bullets thinking; if clean, immediately reply ONLY `{{\"done\":true}}`; otherwise emit ONE compact delta patch (`upsert_texts`, `upsert_shapes`, `remove_shapes`, `upsert_artwork`, `remove_artwork`).\n",
             prep.slide_index, prep.page_id
         )
     };

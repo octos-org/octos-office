@@ -53,6 +53,16 @@ pub fn workflow_driver_definition() -> Value {
                     "type": "string",
                     "description": "MCP tool name prefix used by the host (e.g. 'mcp__office__')."
                 },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional max number of jobs to return from op=next (caps response size for large decks)."
+                },
+                "exclude_items": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional list of item IDs already in-flight or stalled to omit from op=next."
+                },
                 "input": {
                     "type": "object",
                     "description": "Workflow-specific payload for op=prepare."
@@ -93,6 +103,10 @@ struct PptxPrepareInput {
     /// Defaults to `"low"` in `direct` mode (2-turn build+polish with bounded output budget).
     #[serde(default)]
     effort: Option<String>,
+    /// Optional sampling temperature override for worker turns (defaults to `0.6` so
+    /// reasoning models that ignore `effort="low"/"off"` avoid greedy repetition loops).
+    #[serde(default)]
+    temperature: Option<f64>,
 }
 
 fn default_mode() -> String {
@@ -101,6 +115,10 @@ fn default_mode() -> String {
 
 fn default_effort() -> String {
     "low".to_string()
+}
+
+fn default_temperature() -> f64 {
+    0.6
 }
 
 fn default_min_score() -> u8 {
@@ -118,6 +136,8 @@ struct RestylePrepareInput {
     instructions: String,
     #[serde(default)]
     effort: Option<String>,
+    #[serde(default)]
+    temperature: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -136,6 +156,8 @@ struct WorkflowMeta {
     mode: String,
     #[serde(default = "default_effort")]
     effort: String,
+    #[serde(default = "default_temperature")]
+    temperature: f64,
     #[serde(default)]
     instructions: String,
     #[serde(default = "default_min_score")]
@@ -288,6 +310,10 @@ fn pptx_prepare(workspace: &Path, args: &Value) -> Result<Value> {
         .filter(|s| matches!(*s, "off" | "low" | "medium" | "high" | "max"))
         .map(str::to_string)
         .unwrap_or_else(default_effort);
+    let temperature = req
+        .temperature
+        .filter(|t| t.is_finite() && (0.0..=2.0).contains(t))
+        .unwrap_or_else(default_temperature);
     let min_score = req.min_score.unwrap_or(95);
 
     let mut rows = Vec::with_capacity(req.pages.len());
@@ -420,6 +446,7 @@ fn pptx_prepare(workspace: &Path, args: &Value) -> Result<Value> {
             final_reviewer: first_reviewer,
             mode: mode.clone(),
             effort,
+            temperature,
             instructions: req.instructions,
             min_score,
         };
@@ -473,6 +500,7 @@ fn pptx_prepare(workspace: &Path, args: &Value) -> Result<Value> {
         final_reviewer: first_reviewer,
         mode: mode.clone(),
         effort,
+        temperature,
         instructions: req.instructions,
         min_score,
     };
@@ -500,10 +528,30 @@ fn load_meta(workspace: &Path) -> Result<WorkflowMeta> {
     serde_json::from_slice(&raw).wrap_err("parse office-workflow-meta.json")
 }
 
+fn parse_next_batch_filters(args: &Value) -> (Option<usize>, HashSet<String>) {
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .map(|n| n as usize);
+    let exclude = args
+        .get("exclude_items")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    (limit, exclude)
+}
+
 fn pptx_next(workspace: &Path, args: &Value) -> Result<Value> {
     let meta = load_meta(workspace)?;
     let coordinator = resolve_coordinator(args).unwrap_or_else(|_| meta.coordinator.clone());
     let short_id = &meta.workflow_id[..meta.workflow_id.len().min(16)];
+    let (limit, exclude_items) = parse_next_batch_filters(args);
 
     if meta.mode == MODE_DIRECT {
         return pptx_direct::step_direct(
@@ -513,6 +561,9 @@ fn pptx_next(workspace: &Path, args: &Value) -> Result<Value> {
             &meta.pages,
             &meta.instructions,
             &meta.effort,
+            meta.temperature,
+            limit,
+            &exclude_items,
         );
     }
 
@@ -680,7 +731,21 @@ fn pptx_next(workspace: &Path, args: &Value) -> Result<Value> {
         }));
     }
 
-    let blocked = jobs.is_empty() && !all_complete;
+    let total_unfiltered = jobs.len();
+    if !exclude_items.is_empty() {
+        jobs.retain(|j| {
+            j.get("item")
+                .and_then(Value::as_str)
+                .is_none_or(|id| !exclude_items.contains(id))
+        });
+    }
+    let excluded_count = total_unfiltered.saturating_sub(jobs.len());
+    if let Some(max) = limit
+        && jobs.len() > max
+    {
+        jobs.truncate(max);
+    }
+    let blocked = jobs.is_empty() && excluded_count == 0 && !all_complete;
     Ok(json!({
         "done": false,
         "blocked": blocked,
@@ -839,6 +904,10 @@ fn restyle_prepare(workspace: &Path, args: &Value) -> Result<Value> {
         .filter(|s| matches!(*s, "off" | "low" | "medium" | "high" | "max"))
         .map(str::to_string)
         .unwrap_or_else(default_effort);
+    let temperature = req
+        .temperature
+        .filter(|t| t.is_finite() && (0.0..=2.0).contains(t))
+        .unwrap_or_else(default_temperature);
 
     let page_ids =
         pptx_restyle::prepare_restyle(&canon_root, short, &coordinator, &req.source, &req.pages)?;
@@ -855,6 +924,7 @@ fn restyle_prepare(workspace: &Path, args: &Value) -> Result<Value> {
         final_reviewer: String::new(),
         mode: MODE_DIRECT.into(),
         effort,
+        temperature,
         instructions: req.instructions,
         min_score: default_min_score(),
     };
@@ -880,6 +950,7 @@ fn restyle_next(workspace: &Path, args: &Value) -> Result<Value> {
     let meta = load_meta(workspace)?;
     let coordinator = resolve_coordinator(args).unwrap_or_else(|_| meta.coordinator.clone());
     let short_id = &meta.workflow_id[..meta.workflow_id.len().min(16)];
+    let (limit, exclude_items) = parse_next_batch_filters(args);
     pptx_restyle::step_restyle(
         workspace,
         short_id,
@@ -887,6 +958,9 @@ fn restyle_next(workspace: &Path, args: &Value) -> Result<Value> {
         &meta.pages,
         &meta.instructions,
         &meta.effort,
+        meta.temperature,
+        limit,
+        &exclude_items,
     )
 }
 
@@ -1470,6 +1544,91 @@ mod tests {
         assert!(dir.join("out/restyled.pptx").is_file());
         assert!(dir.join("out/restyled-blank.pptx").is_file());
         assert!(dir.join("out/restyled-rendered/slide-001.png").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pptx_direct_next_honors_limit_exclude_items_and_temperature() {
+        let dir =
+            std::env::temp_dir().join(format!("octos-office-wf-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for name in ["p1.png", "p2.png", "p3.png"] {
+            RgbImage::from_pixel(640, 360, Rgb([248, 246, 241]))
+                .save(dir.join(name))
+                .unwrap();
+        }
+        let call_driver = |payload: Value| -> Value {
+            let res = call_workflow_driver(&dir, payload);
+            assert_eq!(res["isError"], false, "driver error: {res}");
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        let prep = call_driver(json!({
+            "op": "prepare",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "input": {
+                "deliverable": "out/batched.pptx",
+                "pages": [
+                    { "id": "P01", "reference": "p1.png" },
+                    { "id": "P02", "reference": "p2.png" },
+                    { "id": "P03", "reference": "p3.png" }
+                ]
+            }
+        }));
+        let wf_id = prep["workflow_id"].as_str().unwrap();
+
+        // Batch 1: limit=1 returns only P01 with default temperature=0.6 and max_output_tokens=16384.
+        let b1 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id,
+            "limit": 1
+        }));
+        assert_eq!(b1["done"], false);
+        assert_eq!(b1["blocked"], false);
+        assert_eq!(b1["has_more"], true);
+        let jobs1 = b1["jobs"].as_array().unwrap();
+        assert_eq!(jobs1.len(), 1);
+        assert_eq!(jobs1[0]["item"], "P01");
+        assert_eq!(jobs1[0]["temperature"], 0.6);
+        assert_eq!(jobs1[0]["max_output_tokens"], 16384);
+
+        // Batch 2: exclude P01 with limit=2 returns P02 and P03.
+        let b2 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id,
+            "limit": 2,
+            "exclude_items": ["P01"]
+        }));
+        assert_eq!(b2["blocked"], false);
+        assert_eq!(b2["has_more"], false);
+        let items2: Vec<&str> = b2["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|j| j["item"].as_str().unwrap())
+            .collect();
+        assert_eq!(items2, vec!["P02", "P03"]);
+
+        // Batch 3: all 3 excluded while in-flight -> jobs empty, blocked=false.
+        let b3 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id,
+            "limit": 1,
+            "exclude_items": ["P01", "P02", "P03"]
+        }));
+        assert_eq!(b3["done"], false);
+        assert_eq!(b3["blocked"], false);
+        assert_eq!(b3["jobs"].as_array().unwrap().len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
