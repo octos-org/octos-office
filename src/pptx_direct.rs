@@ -35,8 +35,6 @@ use sha2::{Digest, Sha256};
 use crate::pptx_bridge;
 
 const PREVIEW_WIDTH: u32 = 1376;
-const RULER_MARGIN_LEFT: u32 = 54;
-const RULER_MARGIN_TOP: u32 = 30;
 const JPEG_QUALITY: u8 = 86;
 const MAX_BUILD_ROUNDS: u32 = 4;
 const MAX_ATTEMPTS: u32 = 12;
@@ -48,21 +46,22 @@ const MAX_REPEAT_INSTANCES: usize = 256;
 const DIRECT_SYSTEM_PROMPT: &str = "\
 You are a presentation engineer reconstructing a 16:9 slide into genuinely editable PowerPoint primitives on the pure-Rust DeckCraft engine.\n\
 Goal: faithfully match the reference slide's layout, chart geometry and proportions, typography, color contrast, and illustrations while keeping every text element, chart mark, card, and divider natively editable.\n\
-Output only one valid JSON object with no markdown fences.\n\
+Pacing: round coordinates to the nearest 5px and keep internal planning concise (do not agonize over 1px decimals or re-verify every unchanged box) so the complete JSON response finishes well inside the token budget. Output only one valid JSON object with no markdown fences.\n\
 Available primitives: inline multi-color text `runs`, rotated labels, DrawingML shapes (`rect`, `roundRect`, `ellipse`, arrows, `line`, custom Bézier `path`), `z`-order, compact `repeat` arrays for dot/rating matrices or grids (prefer `repeat` over emitting >30 individual micro-shapes), and auto-inpainted transparent `artwork` crops for pictorial illustrations and icons.\n\
 Completion criteria: your finished slide is verified by an objective pixel diff and an independent visual judge checking chart/bar proportions, text and numeric completeness, legibility contrast, clean text/shape separation, and unclipped artwork.";
 
 const JUDGE_SYSTEM_PROMPT: &str = "\
 You are an independent visual auditor verifying a reconstructed editable PowerPoint slide against its original reference image.\n\
 Compare the rendered PPTX slide, the red-highlighted pixel-diff overlay, and the text-stripped anti-cheat render against the reference slide.\n\
+Pacing: keep internal reasoning brief and decisive — focus on material visual discrepancies highlighted by the diff overlay and QA report rather than 1-3px font kerning differences. Output only one compact JSON object with no markdown fences.\n\
 Completion criteria:\n\
 1. Chart & geometry fidelity: every bar, diverging bar, progress bar, dot strip, trend line, card, pill badge, and divider matches the reference position, direction, length, and color.\n\
 2. Text & numeric completeness: every title, subtitle, axis label, footnote, and number (including standalone single digits beside dot strips or bars) is present, accurate, unclipped, and legible with high contrast against its background/bar fill.\n\
 3. Clean separation: no bar, line, legend swatch, stray block, or card edge cuts across or covers text.\n\
 4. Artwork & editability: pictorial illustrations and icons are intact and unclipped, and the text-stripped render (Image 4) shows no residual text.\n\
-Output only one compact JSON object with no markdown fences:\n\
+Output schema:\n\
 {\"pass\":true,\"score\":95,\"defects\":[]}\n\
-Set `pass: true` only when score meets the threshold and no material visual discrepancy remains. When `pass: false`, list concrete coordinate-anchored defects (`[x,y,w,h] ...`) so the builder can fix every issue in one repair pass.";
+Set `pass: true` when score meets the threshold and no material visual discrepancy remains. When `pass: false`, list concrete coordinate-anchored defects (`[x,y,w,h] ...`) so the builder can fix every issue in one repair pass.";
 
 /// 5x7 crisp bitmap glyphs for digits `0..=9` used to draw the coordinate ruler.
 const DIGITS_5X7: [[u8; 7]; 10] = [
@@ -327,12 +326,12 @@ fn prepare_one_page(
     Ok(())
 }
 
-/// Render a crisp coordinate-ruler version of a slide (reference OR render):
-/// - Left (`RULER_MARGIN_LEFT`) & top (`RULER_MARGIN_TOP`) white ruler strips
-///   labeled every 200 canvas px using bold 2× bitmap digits (with 100px minor
-///   ticks & faint sub-gridlines) mapped to `(canvas_w_px, canvas_h_px)`.
-/// - Identical canvas-pixel ticks on BOTH `ref-ruler.jpg` and `render-a*.jpg`
-///   let the model read exact pixel coordinates and deltas directly off images.
+/// Render a zero-margin inset coordinate-ruler version of a slide (reference OR render):
+/// - Preserves the exact 1:1 slide frame (`out_w = rw`, `out_h = rh`, ZERO outer margin!)
+///   so multimodal vision encoders' normalized coordinates `(x/W, y/H)` align to the exact
+///   canvas pixel without any margin-induced offset.
+/// - Draws faint gridlines and compact inset axis tick labels along the top/left edges mapped
+///   to `(canvas_w_px, canvas_h_px)`.
 pub(crate) fn save_ruler_overlay_jpeg(
     src: &RgbImage,
     dest: &Path,
@@ -343,7 +342,7 @@ pub(crate) fn save_ruler_overlay_jpeg(
     let (sw, sh) = src.dimensions();
     let rw = target_slide_w.min(sw).max(1);
     let rh = ((u64::from(sh) * u64::from(rw)) / u64::from(sw.max(1))).max(1) as u32;
-    let resized = if rw == sw && rh == sh {
+    let mut canvas = if rw == sw && rh == sh {
         src.clone()
     } else {
         image::imageops::resize(src, rw, rh, FilterType::Lanczos3)
@@ -351,29 +350,6 @@ pub(crate) fn save_ruler_overlay_jpeg(
 
     let cw = canvas_w_px.max(1);
     let ch = canvas_h_px.max(1);
-    let out_w = rw + RULER_MARGIN_LEFT;
-    let out_h = rh + RULER_MARGIN_TOP;
-    let mut canvas = RgbImage::from_pixel(out_w, out_h, Rgb([248, 250, 253]));
-
-    // Copy resized slide into `[RULER_MARGIN_LEFT.., RULER_MARGIN_TOP..]`.
-    for y in 0..rh {
-        for x in 0..rw {
-            canvas.put_pixel(
-                x + RULER_MARGIN_LEFT,
-                y + RULER_MARGIN_TOP,
-                *resized.get_pixel(x, y),
-            );
-        }
-    }
-
-    // Ruler separator lines.
-    for x in 0..out_w {
-        canvas.put_pixel(x, RULER_MARGIN_TOP - 1, Rgb([110, 125, 145]));
-    }
-    for y in 0..out_h {
-        canvas.put_pixel(RULER_MARGIN_LEFT - 1, y, Rgb([110, 125, 145]));
-    }
-
     let major_step = if cw >= 1600 { 200u32 } else { 100u32 };
     let minor_step = major_step / 2;
     let blend = |p: Rgb<u8>, g: [u8; 3], a: f32| -> Rgb<u8> {
@@ -384,59 +360,64 @@ pub(crate) fn save_ruler_overlay_jpeg(
             (f32::from(p.0[2]) * inv + f32::from(g[2]) * a).round() as u8,
         ])
     };
-
-    // Vertical gridlines & bold 2× X labels.
-    let mut cx = 0u32;
-    while cx <= cw {
-        let is_major = cx.is_multiple_of(major_step);
-        let gx = RULER_MARGIN_LEFT
-            + ((u64::from(cx) * u64::from(rw)) / u64::from(cw)).min(u64::from(rw - 1)) as u32;
-        let tick_h = if is_major { 8u32 } else { 4u32 };
-        for ty in (RULER_MARGIN_TOP - tick_h)..RULER_MARGIN_TOP {
-            canvas.put_pixel(gx, ty, Rgb([30, 50, 80]));
-        }
-        if cx > 0 && cx < cw {
-            let alpha = if is_major { 0.16 } else { 0.07 };
-            for y in RULER_MARGIN_TOP..out_h {
-                let p = *canvas.get_pixel(gx, y);
-                canvas.put_pixel(gx, y, blend(p, [25, 115, 210], alpha));
+    let fill_pill = |img: &mut RgbImage, x0: u32, y0: u32, w: u32, h: u32| {
+        let x1 = (x0 + w).min(img.width());
+        let y1 = (y0 + h).min(img.height());
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = *img.get_pixel(x, y);
+                img.put_pixel(x, y, blend(p, [252, 253, 255], 0.72));
             }
+        }
+    };
+
+    // Vertical gridlines & compact inset X labels along the top edge.
+    let mut cx = minor_step;
+    while cx < cw {
+        let is_major = cx.is_multiple_of(major_step);
+        let gx = ((u64::from(cx) * u64::from(rw)) / u64::from(cw)).min(u64::from(rw - 1)) as u32;
+        let alpha = if is_major { 0.14 } else { 0.06 };
+        for y in 0..rh {
+            let p = *canvas.get_pixel(gx, y);
+            canvas.put_pixel(gx, y, blend(p, [25, 115, 210], alpha));
+        }
+        let tick_h = if is_major { 6u32 } else { 3u32 };
+        for ty in 0..tick_h.min(rh) {
+            canvas.put_pixel(gx, ty, Rgb([30, 50, 80]));
         }
         if is_major {
             let label = cx.to_string();
-            let text_w = (label.len() as u32) * 12;
-            let lx = gx.saturating_sub(text_w / 2).max(RULER_MARGIN_LEFT + 1);
-            if lx + text_w < out_w {
-                draw_bitmap_number_scaled(&mut canvas, lx, 5, &label, Rgb([20, 35, 65]), 2);
+            let text_w = (label.len() as u32) * 6;
+            let lx = gx.saturating_sub(text_w / 2).max(2);
+            if lx + text_w + 2 < rw && rh > 18 {
+                fill_pill(&mut canvas, lx.saturating_sub(1), 6, text_w + 2, 10);
+                draw_bitmap_number_scaled(&mut canvas, lx, 7, &label, Rgb([20, 35, 65]), 1);
             }
         }
         cx += minor_step;
     }
 
-    // Horizontal gridlines & bold 2× Y labels.
-    let mut cy = 0u32;
-    while cy <= ch {
+    // Horizontal gridlines & compact inset Y labels along the left edge.
+    let mut cy = minor_step;
+    while cy < ch {
         let is_major = cy.is_multiple_of(major_step);
-        let gy = RULER_MARGIN_TOP
-            + ((u64::from(cy) * u64::from(rh)) / u64::from(ch)).min(u64::from(rh - 1)) as u32;
-        let tick_w = if is_major { 7u32 } else { 4u32 };
-        for tx in (RULER_MARGIN_LEFT - tick_w)..RULER_MARGIN_LEFT {
-            canvas.put_pixel(tx, gy, Rgb([30, 50, 80]));
+        let gy = ((u64::from(cy) * u64::from(rh)) / u64::from(ch)).min(u64::from(rh - 1)) as u32;
+        let alpha = if is_major { 0.14 } else { 0.06 };
+        for x in 0..rw {
+            let p = *canvas.get_pixel(x, gy);
+            canvas.put_pixel(x, gy, blend(p, [25, 115, 210], alpha));
         }
-        if cy > 0 && cy < ch {
-            let alpha = if is_major { 0.16 } else { 0.07 };
-            for x in RULER_MARGIN_LEFT..out_w {
-                let p = *canvas.get_pixel(x, gy);
-                canvas.put_pixel(x, gy, blend(p, [25, 115, 210], alpha));
-            }
+        let tick_w = if is_major { 6u32 } else { 3u32 };
+        for tx in 0..tick_w.min(rw) {
+            canvas.put_pixel(tx, gy, Rgb([30, 50, 80]));
         }
         if is_major {
             let label = cy.to_string();
-            let text_w = (label.len() as u32) * 11;
-            let lx = (RULER_MARGIN_LEFT.saturating_sub(tick_w + 2)).saturating_sub(text_w);
-            let ly = gy.saturating_sub(7).max(RULER_MARGIN_TOP + 1);
-            if ly + 14 < out_h {
-                draw_bitmap_number_scaled(&mut canvas, lx, ly, &label, Rgb([20, 35, 65]), 2);
+            let text_w = (label.len() as u32) * 6;
+            let ly = gy.saturating_sub(3).max(2);
+            if text_w + 10 < rw && ly + 10 < rh {
+                fill_pill(&mut canvas, 6, ly.saturating_sub(1), text_w + 2, 10);
+                draw_bitmap_number_scaled(&mut canvas, 7, ly, &label, Rgb([20, 35, 65]), 1);
             }
         }
         cy += minor_step;
@@ -859,15 +840,14 @@ fn expected_reply_path(short_id: &str, page_id: &str, attempts: u32) -> String {
 
 fn escalate_repair_effort(base: &str, build_rounds_done: u32) -> &'static str {
     match (base, build_rounds_done) {
+        ("off", _) => "off",
         (_, 0) => match base {
-            "off" => "off",
             "medium" => "medium",
             "high" => "high",
             "max" => "max",
             _ => "low",
         },
-        ("off", 1) => "low",
-        ("off" | "low", _) => "medium",
+        ("low", _) => "medium",
         _ => "high",
     }
 }
@@ -1004,8 +984,8 @@ pub fn step_direct(
                     "max_model_calls": 1,
                     "fresh_session": true,
                     "effort": judge_effort_for(effort),
-                    "temperature": 0.25,
-                    "max_output_tokens": 4096u32,
+                    "temperature": temperature,
+                    "max_output_tokens": 8192u32,
                     "output_path": output_path,
                     "state_key": format!("direct:{pid}:judge:a{}", state.attempts)
                 })
@@ -1388,6 +1368,33 @@ pub(crate) fn compute_visual_diff(
         d > 32
     };
 
+    // Neighborhood-tolerant pixel diff (±2px at 672px = ±4px canvas tolerance) ignores tiny
+    // font-kerning/anti-aliasing jitter while brightly catching missing/shifted bars and blocks.
+    let min_neighbor_diff = |img: &RgbImage, x: u32, y: u32, target: [u8; 3]| -> f64 {
+        let mut best = 255.0f64;
+        let x0 = x.saturating_sub(2);
+        let y0 = y.saturating_sub(2);
+        let x1 = (x + 2).min(cmp_w - 1);
+        let y1 = (y + 2).min(cmp_h - 1);
+        for ny in y0..=y1 {
+            for nx in x0..=x1 {
+                let q = img.get_pixel(nx, ny).0;
+                let d = f64::from(
+                    (i32::from(target[0]) - i32::from(q[0])).abs()
+                        + (i32::from(target[1]) - i32::from(q[1])).abs()
+                        + (i32::from(target[2]) - i32::from(q[2])).abs(),
+                ) / 3.0;
+                if d < best {
+                    best = d;
+                    if best <= 20.0 {
+                        return best;
+                    }
+                }
+            }
+        }
+        best
+    };
+
     for y in 0..cmp_h {
         let r = ((y as usize * GRID_ROWS) / cmp_h as usize).min(GRID_ROWS - 1);
         for x in 0..cmp_w {
@@ -1398,8 +1405,8 @@ pub(crate) fn compute_visual_diff(
             let dr = (i32::from(p1[0]) - i32::from(p2[0])).abs();
             let dg = (i32::from(p1[1]) - i32::from(p2[1])).abs();
             let db = (i32::from(p1[2]) - i32::from(p2[2])).abs();
-            let avg_d = f64::from(dr + dg + db) / 3.0;
-            total_rgb_diff += avg_d;
+            let direct_d = f64::from(dr + dg + db) / 3.0;
+            total_rgb_diff += direct_d;
 
             let i1 = is_ink(p1);
             let i2 = is_ink(p2);
@@ -1416,14 +1423,18 @@ pub(crate) fn compute_visual_diff(
             if i2 {
                 cell_ren_ink[ci] += 1;
             }
-            if avg_d > 28.0 {
-                mismatched_px += 1;
-                cell_mis[ci] += 1;
-                // Tint mismatched pixels crimson so missing/shifted elements glow clearly.
-                let nr = ((u16::from(p2[0]) * 55 + 225 * 45) / 100) as u8;
-                let ng = ((u16::from(p2[1]) * 55 + 32 * 45) / 100) as u8;
-                let nb = ((u16::from(p2[2]) * 55 + 32 * 45) / 100) as u8;
-                overlay.put_pixel(x, y, Rgb([nr, ng, nb]));
+            if direct_d > 32.0 {
+                // Only count as a structural mismatch if neither ref nor render matches within ±2px.
+                let tol_d = min_neighbor_diff(&ren_small, x, y, p1)
+                    .max(min_neighbor_diff(&ref_small, x, y, p2));
+                if tol_d > 32.0 {
+                    mismatched_px += 1;
+                    cell_mis[ci] += 1;
+                    let nr = ((u16::from(p2[0]) * 50 + 225 * 50) / 100) as u8;
+                    let ng = ((u16::from(p2[1]) * 50 + 32 * 50) / 100) as u8;
+                    let nb = ((u16::from(p2[2]) * 50 + 32 * 50) / 100) as u8;
+                    overlay.put_pixel(x, y, Rgb([nr, ng, nb]));
+                }
             }
         }
     }
@@ -1437,14 +1448,14 @@ pub(crate) fn compute_visual_diff(
         ((ink_inter as f64 / ink_union as f64) * 1000.0).round() / 1000.0
     };
 
-    // Flag cells with material visual or ink-density divergence and merge adjacent cells into boxes.
+    // Flag cells with material structural or ink-density divergence (ignoring font-kerning jitter).
     let mut hot = [false; GRID_COLS * GRID_ROWS];
     for i in 0..(GRID_COLS * GRID_ROWS) {
         let n = cell_px[i].max(1) as f64;
         let mis_pct = (cell_mis[i] as f64 / n) * 100.0;
         let ref_pct = (cell_ref_ink[i] as f64 / n) * 100.0;
         let ren_pct = (cell_ren_ink[i] as f64 / n) * 100.0;
-        if mis_pct >= 8.0 || (ref_pct - ren_pct).abs() >= 6.0 {
+        if mis_pct >= 12.0 || (ref_pct - ren_pct).abs() >= 8.0 {
             hot[i] = true;
         }
     }
@@ -3930,12 +3941,26 @@ mod tests {
     #[test]
     fn repair_effort_escalates_cleanly() {
         assert_eq!(escalate_repair_effort("off", 0), "off");
-        assert_eq!(escalate_repair_effort("off", 1), "low");
-        assert_eq!(escalate_repair_effort("off", 2), "medium");
+        assert_eq!(escalate_repair_effort("off", 1), "off");
+        assert_eq!(escalate_repair_effort("off", 2), "off");
         assert_eq!(escalate_repair_effort("low", 0), "low");
         assert_eq!(escalate_repair_effort("low", 1), "medium");
         assert_eq!(escalate_repair_effort("medium", 1), "high");
         assert_eq!(judge_effort_for("off"), "low");
         assert_eq!(judge_effort_for("medium"), "medium");
+    }
+
+    #[test]
+    fn ruler_overlay_preserves_exact_slide_dimensions_with_zero_outer_margin() {
+        let dir = std::env::temp_dir().join(format!("octos-ruler-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = RgbImage::from_pixel(1344, 756, Rgb([248, 246, 241]));
+        let dest = dir.join("ruler.jpg");
+        save_ruler_overlay_jpeg(&src, &dest, PREVIEW_WIDTH, 1344, 756).unwrap();
+        let loaded = image::open(&dest).unwrap();
+        assert_eq!(loaded.width(), 1344);
+        assert_eq!(loaded.height(), 756);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
