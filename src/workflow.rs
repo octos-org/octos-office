@@ -17,7 +17,7 @@ use crate::{pptx_bridge, pptx_direct, pptx_packed, pptx_restyle};
 const META_PATH: &str = ".octos/office-workflow-meta.json";
 const PEER_BATCH_PATH: &str = ".octos/pptx-peer-batch.json";
 const DEFAULT_MAX_ROUNDS: u32 = 16;
-const DIRECT_MAX_ROUNDS: u32 = 6;
+const DIRECT_MAX_ROUNDS: u32 = 12;
 const DEFAULT_MAX_CALLS_PER_TURN: u32 = 80;
 const MODE_DIRECT: &str = "direct";
 const MODE_PACKED: &str = "packed";
@@ -314,7 +314,9 @@ fn pptx_prepare(workspace: &Path, args: &Value) -> Result<Value> {
         .temperature
         .filter(|t| t.is_finite() && (0.0..=2.0).contains(t))
         .unwrap_or_else(default_temperature);
-    let min_score = req.min_score.unwrap_or(95);
+    let min_score = req
+        .min_score
+        .unwrap_or(if mode == MODE_DIRECT { 90 } else { 95 });
 
     let mut rows = Vec::with_capacity(req.pages.len());
     let mut page_ids = Vec::with_capacity(req.pages.len());
@@ -562,6 +564,7 @@ fn pptx_next(workspace: &Path, args: &Value) -> Result<Value> {
             &meta.instructions,
             &meta.effort,
             meta.temperature,
+            meta.min_score,
             limit,
             &exclude_items,
         );
@@ -1380,7 +1383,7 @@ mod tests {
         )
         .unwrap();
 
-        // 3. Turn 2: polish jobs with [ref-ruler, render, blank]
+        // 3. After Turn-1 build, BOTH pages route to independent visual Judge with [ref, render, diff, blank].
         let n2 = call_driver(json!({
             "op": "next",
             "workflow": "pptx_editable",
@@ -1388,24 +1391,79 @@ mod tests {
             "workflow_id": wf_id
         }));
         assert_eq!(n2["done"], false);
-        for j in n2["jobs"].as_array().unwrap() {
-            assert_eq!(j["phase"], "polish");
-            assert_eq!(j["attachments"].as_array().unwrap().len(), 3);
-            std::fs::write(
-                dir.join(j["output_path"].as_str().unwrap()),
-                r#"{"done":true}"#,
-            )
-            .unwrap();
+        let jobs2 = n2["jobs"].as_array().unwrap();
+        assert_eq!(jobs2.len(), 2);
+        for j in jobs2 {
+            assert_eq!(j["phase"], "judge");
+            assert_eq!(j["role"], "judge");
+            assert_eq!(j["attachments"].as_array().unwrap().len(), 4);
         }
+        // Judge rejects P01 with a concrete defect and approves P02 immediately.
+        std::fs::write(
+            dir.join(jobs2[0]["output_path"].as_str().unwrap()),
+            r#"{"pass":false,"score":74,"defects":["[40,120,260,180] card height too short"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(jobs2[1]["output_path"].as_str().unwrap()),
+            r#"{"pass":true,"score":94,"defects":[]}"#,
+        )
+        .unwrap();
+
+        // 4. P02 is done+approved; P01 routes to Repair with escalated effort (`low` -> `medium`) + diff overlay.
         let n3 = call_driver(json!({
             "op": "next",
             "workflow": "pptx_editable",
             "coordinator": "session:test-coord",
             "workflow_id": wf_id
         }));
-        assert_eq!(n3["done"], true);
+        assert_eq!(n3["done"], false);
+        let jobs3 = n3["jobs"].as_array().unwrap();
+        assert_eq!(jobs3.len(), 1);
+        assert_eq!(jobs3[0]["item"], "P01");
+        assert_eq!(jobs3[0]["phase"], "repair");
+        assert_eq!(jobs3[0]["role"], "author");
+        assert_eq!(jobs3[0]["effort"], "medium");
+        assert_eq!(jobs3[0]["attachments"].as_array().unwrap().len(), 4);
+        assert!(
+            jobs3[0]["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("card height too short")
+        );
+        std::fs::write(
+            dir.join(jobs3[0]["output_path"].as_str().unwrap()),
+            r#"{"upsert_shapes":[{"id":"card1","box":[40,120,260,210]}]}"#,
+        )
+        .unwrap();
 
-        // 4. Finalize -> pure-Rust DeckCraft multi-slide assembly (with & without artwork_layers)
+        // 5. Repaired P01 routes back to independent Judge for verification -> approves!
+        let n4 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        assert_eq!(n4["done"], false);
+        let jobs4 = n4["jobs"].as_array().unwrap();
+        assert_eq!(jobs4.len(), 1);
+        assert_eq!(jobs4[0]["item"], "P01");
+        assert_eq!(jobs4[0]["phase"], "judge");
+        std::fs::write(
+            dir.join(jobs4[0]["output_path"].as_str().unwrap()),
+            r#"{"pass":true,"score":96,"defects":[]}"#,
+        )
+        .unwrap();
+
+        let n5 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_editable",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        assert_eq!(n5["done"], true);
+
+        // 6. Finalize -> pure-Rust DeckCraft multi-slide assembly with honest approval summary
         let fin = call_driver(json!({
             "op": "finalize",
             "workflow": "pptx_editable",
@@ -1415,6 +1473,8 @@ mod tests {
         assert_eq!(fin["status"], "assembled");
         assert_eq!(fin["mode"], "direct");
         assert_eq!(fin["slide_count"], 2);
+        assert_eq!(fin["approved_slides"], 2);
+        assert_eq!(fin["unapproved_slides"], json!([]));
         assert!(dir.join("out/direct-deck.pptx").is_file());
         assert!(dir.join("out/direct-deck-rendered/slide-001.png").is_file());
         assert!(dir.join("out/direct-deck-rendered/slide-002.png").is_file());

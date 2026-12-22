@@ -38,19 +38,31 @@ const PREVIEW_WIDTH: u32 = 1376;
 const RULER_MARGIN_LEFT: u32 = 54;
 const RULER_MARGIN_TOP: u32 = 30;
 const JPEG_QUALITY: u8 = 86;
-const MAX_TURNS: u32 = 3;
-const MAX_ATTEMPTS: u32 = 5;
+const MAX_BUILD_ROUNDS: u32 = 4;
+const MAX_ATTEMPTS: u32 = 12;
 const MAX_INLINE_INPUT_BYTES: usize = 48 * 1024;
 const MAX_ERROR_CHARS: usize = 2000;
 const MAX_NEXT_JOBS_BYTES: usize = 180_000;
 const MAX_REPEAT_INSTANCES: usize = 256;
 
 const DIRECT_SYSTEM_PROMPT: &str = "\
-You are an expert presentation engineer building pixel-faithful, genuinely editable 16:9 PowerPoint slides directly on the pure-Rust DeckCraft engine.\n\
-Keep internal reasoning brief and decisive (under 150 words — round coordinates to the nearest 5px, NEVER re-verify every coordinate pixel-by-pixel or loop on self-checks; on polish turns spend at most 3 short bullets and immediately reply {\"done\":true} if visually aligned and hard_issues is empty) and output ONLY one valid JSON object with no markdown fences.\n\
-You have full vector expressiveness: inline multi-color text `runs`, rotated/slanted labels, custom Bézier `path` (`M/L/C/Q/Z`), dashes, arrowheads, transparent fills (`color:\"none\"`), `z`-order, compact `repeat` arrays for dot/rating matrices or grids, and auto-inpainted transparent `artwork` crops.\n\
-Token-budget rule: NEVER emit >30 repetitive micro-shapes (dot matrices, rating circles, dense tick grids) individually — represent each row/grid with ONE shape using `repeat` (or a clean `artwork` crop).\n\
-Be faithful to every word, number, color, slant, divider, connector, card, and illustration in the reference slide.";
+You are a presentation engineer reconstructing a 16:9 slide into genuinely editable PowerPoint primitives on the pure-Rust DeckCraft engine.\n\
+Goal: faithfully match the reference slide's layout, chart geometry and proportions, typography, color contrast, and illustrations while keeping every text element, chart mark, card, and divider natively editable.\n\
+Output only one valid JSON object with no markdown fences.\n\
+Available primitives: inline multi-color text `runs`, rotated labels, DrawingML shapes (`rect`, `roundRect`, `ellipse`, arrows, `line`, custom Bézier `path`), `z`-order, compact `repeat` arrays for dot/rating matrices or grids (prefer `repeat` over emitting >30 individual micro-shapes), and auto-inpainted transparent `artwork` crops for pictorial illustrations and icons.\n\
+Completion criteria: your finished slide is verified by an objective pixel diff and an independent visual judge checking chart/bar proportions, text and numeric completeness, legibility contrast, clean text/shape separation, and unclipped artwork.";
+
+const JUDGE_SYSTEM_PROMPT: &str = "\
+You are an independent visual auditor verifying a reconstructed editable PowerPoint slide against its original reference image.\n\
+Compare the rendered PPTX slide, the red-highlighted pixel-diff overlay, and the text-stripped anti-cheat render against the reference slide.\n\
+Completion criteria:\n\
+1. Chart & geometry fidelity: every bar, diverging bar, progress bar, dot strip, trend line, card, pill badge, and divider matches the reference position, direction, length, and color.\n\
+2. Text & numeric completeness: every title, subtitle, axis label, footnote, and number (including standalone single digits beside dot strips or bars) is present, accurate, unclipped, and legible with high contrast against its background/bar fill.\n\
+3. Clean separation: no bar, line, legend swatch, stray block, or card edge cuts across or covers text.\n\
+4. Artwork & editability: pictorial illustrations and icons are intact and unclipped, and the text-stripped render (Image 4) shows no residual text.\n\
+Output only one compact JSON object with no markdown fences:\n\
+{\"pass\":true,\"score\":95,\"defects\":[]}\n\
+Set `pass: true` only when score meets the threshold and no material visual discrepancy remains. When `pass: false`, list concrete coordinate-anchored defects (`[x,y,w,h] ...`) so the builder can fix every issue in one repair pass.";
 
 /// 5x7 crisp bitmap glyphs for digits `0..=9` used to draw the coordinate ruler.
 const DIGITS_5X7: [[u8; 7]; 10] = [
@@ -105,11 +117,25 @@ pub struct MeasuredLine {
     pub quad: Option<[[f64; 2]; 4]>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectStage {
+    #[default]
+    Build,
+    Judge,
+    Repair,
+    Done,
+}
+
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct DirectPageState {
     pub turn: u32,
     pub attempts: u32,
     pub done: bool,
+    #[serde(default)]
+    pub stage: DirectStage,
+    #[serde(default)]
+    pub approved: bool,
     #[serde(default)]
     pub last_error: Option<String>,
     /// Last compact author-level slide JSON (`texts`, `shapes`, `artwork`).
@@ -121,9 +147,15 @@ pub struct DirectPageState {
     #[serde(default)]
     pub last_render_jpg: Option<String>,
     #[serde(default)]
+    pub last_diff_jpg: Option<String>,
+    #[serde(default)]
     pub last_blank_jpg: Option<String>,
     #[serde(default)]
+    pub last_visual_diff: Option<Value>,
+    #[serde(default)]
     pub last_qa: Option<Value>,
+    #[serde(default)]
+    pub last_judge: Option<Value>,
     #[serde(default)]
     pub consumed_outputs: Vec<String>,
 }
@@ -825,10 +857,33 @@ fn expected_reply_path(short_id: &str, page_id: &str, attempts: u32) -> String {
     format!("{}/reply-a{attempts}.txt", page_dir_rel(short_id, page_id))
 }
 
+fn escalate_repair_effort(base: &str, build_rounds_done: u32) -> &'static str {
+    match (base, build_rounds_done) {
+        (_, 0) => match base {
+            "off" => "off",
+            "medium" => "medium",
+            "high" => "high",
+            "max" => "max",
+            _ => "low",
+        },
+        ("off", 1) => "low",
+        ("off" | "low", _) => "medium",
+        _ => "high",
+    }
+}
+
+fn judge_effort_for(base: &str) -> &'static str {
+    match base {
+        "medium" => "medium",
+        "high" | "max" => "high",
+        _ => "low",
+    }
+}
+
 /// Phase A + B of `workflow_driver(op="next")` in `direct` mode:
-/// 1. Process any newly written page replies in parallel (build + render + QA);
-/// 2. Emit single-owner jobs for unfinished pages, respecting `exclude_items`,
-///    `limit`, and a byte cap so large decks never hit MCP payload truncation.
+/// 1. Process any newly written author or judge replies in parallel;
+/// 2. Emit the next `build`, `judge`, or `repair` job per unfinished page,
+///    respecting `exclude_items`, `limit`, and the MCP payload byte cap.
 #[allow(clippy::too_many_arguments)]
 pub fn step_direct(
     workspace: &Path,
@@ -838,6 +893,7 @@ pub fn step_direct(
     shared_brief: &str,
     effort: &str,
     temperature: f64,
+    min_score: u8,
     limit: Option<usize>,
     exclude_items: &HashSet<String>,
 ) -> Result<Value> {
@@ -859,7 +915,15 @@ pub fn step_direct(
                 .into_iter()
                 .map(|(pid, state, reply_rel)| {
                     scope.spawn(move || {
-                        process_page_reply(workspace, short_id, coordinator, &pid, state, reply_rel)
+                        process_page_reply(
+                            workspace,
+                            short_id,
+                            coordinator,
+                            &pid,
+                            state,
+                            reply_rel,
+                            min_score,
+                        )
                     })
                 })
                 .collect();
@@ -892,12 +956,21 @@ pub fn step_direct(
             .and_then(|q| q["hard_issues"].as_array())
             .map(Vec::len)
             .unwrap_or(0);
+        let judge_score = state.last_judge.as_ref().and_then(|j| j["score"].as_u64());
+        let mismatch_pct = state
+            .last_visual_diff
+            .as_ref()
+            .and_then(|d| d["mismatch_pct"].as_f64());
         page_summaries.push(json!({
             "id": pid,
             "done": state.done,
+            "approved": state.approved,
+            "stage": state.stage,
             "turn": state.turn,
             "attempts": state.attempts,
             "hard_issues": qa_issues,
+            "judge_score": judge_score,
+            "mismatch_pct": mismatch_pct,
             "last_error": state.last_error
         }));
         if state.done {
@@ -913,34 +986,68 @@ pub fn step_direct(
             continue;
         }
         let prep = load_prep(workspace, short_id, pid)?;
-        let phase = match state.turn {
-            0 => "build",
-            1 => "polish",
-            _ => "final_polish",
-        };
-        let (attachments, prompt) =
-            build_direct_prompt(workspace, &prep, &state, phase, shared_brief);
         let output_path = expected_reply_path(short_id, pid, state.attempts);
-        let max_out = 16384u32;
-
-        let job = json!({
-            "item": pid,
-            "phase": phase,
-            "role": "author",
-            "identity": format!("session:direct-{short_id}-{pid}"),
-            "serial_group": Value::Null,
-            "system_instructions": DIRECT_SYSTEM_PROMPT,
-            "attachments": attachments,
-            "prompt": prompt,
-            "allowed_tools": [],
-            "max_model_calls": 1,
-            "fresh_session": true,
-            "effort": effort,
-            "temperature": temperature,
-            "max_output_tokens": max_out,
-            "output_path": output_path,
-            "state_key": format!("direct:{pid}:{phase}:a{}", state.attempts)
-        });
+        let job = match state.stage {
+            DirectStage::Judge => {
+                let (attachments, prompt) =
+                    build_judge_prompt(&prep, &state, shared_brief, min_score);
+                json!({
+                    "item": pid,
+                    "phase": "judge",
+                    "role": "judge",
+                    "identity": format!("session:direct-{short_id}-{pid}-judge"),
+                    "serial_group": Value::Null,
+                    "system_instructions": JUDGE_SYSTEM_PROMPT,
+                    "attachments": attachments,
+                    "prompt": prompt,
+                    "allowed_tools": [],
+                    "max_model_calls": 1,
+                    "fresh_session": true,
+                    "effort": judge_effort_for(effort),
+                    "temperature": 0.25,
+                    "max_output_tokens": 4096u32,
+                    "output_path": output_path,
+                    "state_key": format!("direct:{pid}:judge:a{}", state.attempts)
+                })
+            }
+            DirectStage::Build | DirectStage::Repair => {
+                let phase = if state.stage == DirectStage::Build {
+                    "build"
+                } else {
+                    "repair"
+                };
+                let max_out = 16384u32;
+                let turn_effort = escalate_repair_effort(effort, state.turn);
+                let (attachments, prompt) = build_direct_prompt(
+                    workspace,
+                    &prep,
+                    &state,
+                    phase,
+                    shared_brief,
+                    min_score,
+                    max_out,
+                );
+                json!({
+                    "item": pid,
+                    "phase": phase,
+                    "role": "author",
+                    "identity": format!("session:direct-{short_id}-{pid}-author"),
+                    "serial_group": Value::Null,
+                    "system_instructions": DIRECT_SYSTEM_PROMPT,
+                    "attachments": attachments,
+                    "prompt": prompt,
+                    "allowed_tools": [],
+                    "max_model_calls": 1,
+                    "fresh_session": true,
+                    "effort": turn_effort,
+                    "temperature": temperature,
+                    "max_output_tokens": max_out,
+                    "output_path": output_path,
+                    "state_key": format!("direct:{pid}:{phase}:a{}", state.attempts)
+                })
+            }
+            DirectStage::Done => continue,
+        };
         let est_bytes = serde_json::to_string(&job).map_or(0, |s| s.len());
         if !jobs.is_empty() && jobs_bytes + est_bytes > MAX_NEXT_JOBS_BYTES {
             has_more = true;
@@ -957,6 +1064,7 @@ pub fn step_direct(
         "jobs": jobs,
         "summary": {
             "mode": "direct",
+            "min_score": min_score,
             "pages": page_summaries
         }
     }))
@@ -969,12 +1077,17 @@ fn process_page_reply(
     page_id: &str,
     mut state: DirectPageState,
     reply_rel: String,
+    min_score: u8,
 ) -> Result<()> {
     let raw = fs::read_to_string(workspace.join(&reply_rel))
         .wrap_err_with(|| format!("read `{reply_rel}`"))?;
     let attempt = state.attempts;
     state.attempts += 1;
     state.consumed_outputs.push(reply_rel);
+
+    if state.stage == DirectStage::Judge {
+        return process_judge_reply(workspace, short_id, page_id, state, &raw, min_score);
+    }
 
     let prep = load_prep(workspace, short_id, page_id)?;
     let parsed = match extract_json_object(&raw) {
@@ -983,37 +1096,11 @@ fn process_page_reply(
             state.last_error = Some(truncate_str(&format!("{err:#}"), MAX_ERROR_CHARS));
             if state.attempts >= MAX_ATTEMPTS && state.last_spec_path.is_some() {
                 state.done = true;
+                state.stage = DirectStage::Done;
             }
             return save_state(workspace, short_id, page_id, &state);
         }
     };
-
-    // Fast path: on polish turns, model says `{"done": true}` with no patch.
-    let explicit_done = parsed.get("done").and_then(Value::as_bool) == Some(true);
-    let has_patch = parsed.get("texts").is_some()
-        || parsed.get("upsert_texts").is_some()
-        || parsed.get("remove_texts").is_some()
-        || parsed.get("shapes").is_some()
-        || parsed.get("upsert_shapes").is_some()
-        || parsed.get("remove_shapes").is_some()
-        || parsed.get("artwork").is_some()
-        || parsed.get("upsert_artwork").is_some()
-        || parsed.get("remove_artwork").is_some()
-        || parsed.get("upsert").is_some();
-
-    if explicit_done && !has_patch && state.last_spec_path.is_some() {
-        let hard_issues = state
-            .last_qa
-            .as_ref()
-            .and_then(|q| q["hard_issues"].as_array())
-            .map(Vec::len)
-            .unwrap_or(0);
-        if hard_issues == 0 || state.turn + 1 >= MAX_TURNS {
-            state.done = true;
-            state.last_error = None;
-            return save_state(workspace, short_id, page_id, &state);
-        }
-    }
 
     let prev_author: Option<Value> = state
         .last_author_path
@@ -1037,6 +1124,7 @@ fn process_page_reply(
                 state.last_error = Some(truncate_str(&format!("{err:#}"), MAX_ERROR_CHARS));
                 if state.attempts >= MAX_ATTEMPTS && state.last_spec_path.is_some() {
                     state.done = true;
+                    state.stage = DirectStage::Done;
                 }
                 return save_state(workspace, short_id, page_id, &state);
             }
@@ -1067,6 +1155,7 @@ fn process_page_reply(
         state.last_error = Some(truncate_str(&built.to_string(), MAX_ERROR_CHARS));
         if state.attempts >= MAX_ATTEMPTS && state.last_spec_path.is_some() {
             state.done = true;
+            state.stage = DirectStage::Done;
         }
         return save_state(workspace, short_id, page_id, &state);
     }
@@ -1098,15 +1187,38 @@ fn process_page_reply(
 
     let render_png = workspace.join(format!("{render_dir}/slide-001.png"));
     let render_jpg_rel = format!("{dir_rel}/render-a{attempt}.jpg");
+    let diff_jpg_rel = format!("{dir_rel}/diff-a{attempt}.jpg");
+    let mut diff_opt = None;
+    let mut visual_diff_val = None;
+    let cw_u = prep.canvas.width_px.round().max(1.0) as u32;
+    let ch_u = prep.canvas.height_px.round().max(1.0) as u32;
     if render_png.is_file() {
-        let img = image::open(&render_png)?;
+        let render_rgb = image::open(&render_png)?.to_rgb8();
         save_ruler_overlay_jpeg(
-            &img.to_rgb8(),
+            &render_rgb,
             &workspace.join(&render_jpg_rel),
             PREVIEW_WIDTH,
-            prep.canvas.width_px.round().max(1.0) as u32,
-            prep.canvas.height_px.round().max(1.0) as u32,
+            cw_u,
+            ch_u,
         )?;
+        if let Ok(ref_img) = image::open(workspace.join(&prep.ref_path)) {
+            let bg_rgb = prep
+                .canvas_color
+                .as_deref()
+                .and_then(parse_hex_rgb)
+                .unwrap_or([248, 246, 241]);
+            let (diff_rgb, diff_json) =
+                compute_visual_diff(&ref_img.to_rgb8(), &render_rgb, cw_u, ch_u, bg_rgb);
+            save_ruler_overlay_jpeg(
+                &diff_rgb,
+                &workspace.join(&diff_jpg_rel),
+                PREVIEW_WIDTH,
+                cw_u,
+                ch_u,
+            )?;
+            diff_opt = Some(diff_jpg_rel);
+            visual_diff_val = Some(diff_json);
+        }
     }
 
     let blank_png = workspace.join(format!("{blank_render_dir}/slide-001.png"));
@@ -1119,7 +1231,7 @@ fn process_page_reply(
         None
     };
 
-    // Inspect fonts & run fast deterministic QA.
+    // Inspect fonts & run deterministic QA.
     let inspect = pptx_bridge::run_pptx_tool(
         workspace,
         json!({ "action": "inspect", "input": editable_pptx }),
@@ -1133,19 +1245,301 @@ fn process_page_reply(
     state.last_author_path = Some(author_rel);
     state.last_spec_path = Some(spec_rel);
     state.last_render_jpg = Some(render_jpg_rel);
+    state.last_diff_jpg = diff_opt;
     state.last_blank_jpg = blank_opt;
-    state.last_qa = Some(qa.clone());
+    state.last_visual_diff = visual_diff_val;
+    state.last_qa = Some(qa);
 
-    let hard_issues = qa["hard_issues"].as_array().map(Vec::len).unwrap_or(0);
-    if (explicit_done && hard_issues == 0)
-        || (state.turn >= 2 && hard_issues == 0)
-        || state.turn >= MAX_TURNS
-        || state.attempts >= MAX_ATTEMPTS
-    {
+    // Every completed build goes to the independent visual judge (never self-approved).
+    if state.attempts >= MAX_ATTEMPTS {
         state.done = true;
+        state.approved = false;
+        state.stage = DirectStage::Done;
+    } else {
+        state.stage = DirectStage::Judge;
     }
 
     save_state(workspace, short_id, page_id, &state)
+}
+
+fn process_judge_reply(
+    workspace: &Path,
+    short_id: &str,
+    page_id: &str,
+    mut state: DirectPageState,
+    raw: &str,
+    min_score: u8,
+) -> Result<()> {
+    let parsed = match extract_json_object(raw) {
+        Ok(v) => v,
+        Err(err) => {
+            state.last_error = Some(truncate_str(
+                &format!("judge JSON parse error: {err:#}"),
+                MAX_ERROR_CHARS,
+            ));
+            if state.attempts >= MAX_ATTEMPTS {
+                state.done = true;
+                state.approved = false;
+                state.stage = DirectStage::Done;
+            }
+            return save_state(workspace, short_id, page_id, &state);
+        }
+    };
+
+    let raw_pass = parsed
+        .get("pass")
+        .or_else(|| parsed.get("accepted"))
+        .and_then(Value::as_bool);
+    let raw_score = parsed
+        .get("score")
+        .and_then(Value::as_u64)
+        .map(|s| s.min(100) as u8);
+    if raw_pass.is_none() && raw_score.is_none() {
+        state.last_error = Some("judge reply missing `pass` and `score` fields".into());
+        if state.attempts >= MAX_ATTEMPTS {
+            state.done = true;
+            state.approved = false;
+            state.stage = DirectStage::Done;
+        }
+        return save_state(workspace, short_id, page_id, &state);
+    }
+
+    let score = raw_score.unwrap_or(if raw_pass == Some(true) { min_score } else { 0 });
+    let pass = raw_pass.unwrap_or(score >= min_score);
+    let defects: Vec<String> = parsed
+        .get("defects")
+        .or_else(|| parsed.get("issues"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| match v {
+                    Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                    Value::Object(_) => Some(v.to_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let qa_hard = state
+        .last_qa
+        .as_ref()
+        .and_then(|q| q["hard_issues"].as_array())
+        .map(Vec::len)
+        .unwrap_or(0);
+
+    state.last_error = None;
+    state.last_judge = Some(json!({
+        "pass": pass,
+        "score": score,
+        "defects": defects
+    }));
+
+    if pass && score >= min_score && qa_hard == 0 {
+        state.approved = true;
+        state.done = true;
+        state.stage = DirectStage::Done;
+    } else if state.turn >= MAX_BUILD_ROUNDS || state.attempts >= MAX_ATTEMPTS {
+        state.approved = false;
+        state.done = true;
+        state.stage = DirectStage::Done;
+    } else {
+        state.stage = DirectStage::Repair;
+    }
+
+    save_state(workspace, short_id, page_id, &state)
+}
+
+/// Pure-Rust objective visual diff between reference and rendered editable slide.
+/// Computes global RGB mismatch, foreground ink IoU, and merged `[x,y,w,h]` hotspots
+/// in canvas pixels, and produces a crimson-tinted overlay image highlighting discrepancies.
+pub(crate) fn compute_visual_diff(
+    ref_rgb: &RgbImage,
+    render_rgb: &RgbImage,
+    canvas_w: u32,
+    canvas_h: u32,
+    bg_rgb: [u8; 3],
+) -> (RgbImage, Value) {
+    const GRID_COLS: usize = 8;
+    const GRID_ROWS: usize = 6;
+    let cmp_w = 672u32;
+    let cmp_h = ((f64::from(cmp_w) * f64::from(canvas_h.max(1)) / f64::from(canvas_w.max(1)))
+        .round() as u32)
+        .clamp(120, 672);
+
+    let ref_small = image::imageops::resize(ref_rgb, cmp_w, cmp_h, FilterType::Triangle);
+    let ren_small = image::imageops::resize(render_rgb, cmp_w, cmp_h, FilterType::Triangle);
+    let mut overlay = ren_small.clone();
+
+    let mut total_rgb_diff = 0.0f64;
+    let mut mismatched_px = 0u64;
+    let mut ink_inter = 0u64;
+    let mut ink_union = 0u64;
+
+    let mut cell_px = [0u64; GRID_COLS * GRID_ROWS];
+    let mut cell_mis = [0u64; GRID_COLS * GRID_ROWS];
+    let mut cell_ref_ink = [0u64; GRID_COLS * GRID_ROWS];
+    let mut cell_ren_ink = [0u64; GRID_COLS * GRID_ROWS];
+
+    let is_ink = |p: [u8; 3]| -> bool {
+        let d = (i32::from(p[0]) - i32::from(bg_rgb[0])).abs()
+            + (i32::from(p[1]) - i32::from(bg_rgb[1])).abs()
+            + (i32::from(p[2]) - i32::from(bg_rgb[2])).abs();
+        d > 32
+    };
+
+    for y in 0..cmp_h {
+        let r = ((y as usize * GRID_ROWS) / cmp_h as usize).min(GRID_ROWS - 1);
+        for x in 0..cmp_w {
+            let c = ((x as usize * GRID_COLS) / cmp_w as usize).min(GRID_COLS - 1);
+            let ci = r * GRID_COLS + c;
+            let p1 = ref_small.get_pixel(x, y).0;
+            let p2 = ren_small.get_pixel(x, y).0;
+            let dr = (i32::from(p1[0]) - i32::from(p2[0])).abs();
+            let dg = (i32::from(p1[1]) - i32::from(p2[1])).abs();
+            let db = (i32::from(p1[2]) - i32::from(p2[2])).abs();
+            let avg_d = f64::from(dr + dg + db) / 3.0;
+            total_rgb_diff += avg_d;
+
+            let i1 = is_ink(p1);
+            let i2 = is_ink(p2);
+            if i1 && i2 {
+                ink_inter += 1;
+            }
+            if i1 || i2 {
+                ink_union += 1;
+            }
+            cell_px[ci] += 1;
+            if i1 {
+                cell_ref_ink[ci] += 1;
+            }
+            if i2 {
+                cell_ren_ink[ci] += 1;
+            }
+            if avg_d > 28.0 {
+                mismatched_px += 1;
+                cell_mis[ci] += 1;
+                // Tint mismatched pixels crimson so missing/shifted elements glow clearly.
+                let nr = ((u16::from(p2[0]) * 55 + 225 * 45) / 100) as u8;
+                let ng = ((u16::from(p2[1]) * 55 + 32 * 45) / 100) as u8;
+                let nb = ((u16::from(p2[2]) * 55 + 32 * 45) / 100) as u8;
+                overlay.put_pixel(x, y, Rgb([nr, ng, nb]));
+            }
+        }
+    }
+
+    let total_px = f64::from(cmp_w) * f64::from(cmp_h);
+    let mean_rgb_diff = ((total_rgb_diff / total_px.max(1.0)) * 10.0).round() / 10.0;
+    let mismatch_pct = ((mismatched_px as f64 / total_px.max(1.0)) * 1000.0).round() / 10.0;
+    let ink_iou = if ink_union == 0 {
+        1.0
+    } else {
+        ((ink_inter as f64 / ink_union as f64) * 1000.0).round() / 1000.0
+    };
+
+    // Flag cells with material visual or ink-density divergence and merge adjacent cells into boxes.
+    let mut hot = [false; GRID_COLS * GRID_ROWS];
+    for i in 0..(GRID_COLS * GRID_ROWS) {
+        let n = cell_px[i].max(1) as f64;
+        let mis_pct = (cell_mis[i] as f64 / n) * 100.0;
+        let ref_pct = (cell_ref_ink[i] as f64 / n) * 100.0;
+        let ren_pct = (cell_ren_ink[i] as f64 / n) * 100.0;
+        if mis_pct >= 8.0 || (ref_pct - ren_pct).abs() >= 6.0 {
+            hot[i] = true;
+        }
+    }
+
+    let mut visited = [false; GRID_COLS * GRID_ROWS];
+    let mut regions: Vec<(f64, usize, usize, usize, usize, &'static str)> = Vec::new();
+    for r in 0..GRID_ROWS {
+        for c in 0..GRID_COLS {
+            let start = r * GRID_COLS + c;
+            if !hot[start] || visited[start] {
+                continue;
+            }
+            let mut q = VecDeque::new();
+            visited[start] = true;
+            q.push_back((r, c));
+            let (mut r0, mut c0, mut r1, mut c1) = (r, c, r, c);
+            let (mut sum_px, mut sum_mis, mut sum_ref, mut sum_ren) = (0u64, 0u64, 0u64, 0u64);
+            while let Some((cr, cc)) = q.pop_front() {
+                let idx = cr * GRID_COLS + cc;
+                r0 = r0.min(cr);
+                c0 = c0.min(cc);
+                r1 = r1.max(cr);
+                c1 = c1.max(cc);
+                sum_px += cell_px[idx];
+                sum_mis += cell_mis[idx];
+                sum_ref += cell_ref_ink[idx];
+                sum_ren += cell_ren_ink[idx];
+                for (dr, dc) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nr = cr as i32 + dr;
+                    let nc = cc as i32 + dc;
+                    if nr >= 0 && nr < GRID_ROWS as i32 && nc >= 0 && nc < GRID_COLS as i32 {
+                        let ni = nr as usize * GRID_COLS + nc as usize;
+                        if hot[ni] && !visited[ni] {
+                            visited[ni] = true;
+                            q.push_back((nr as usize, nc as usize));
+                        }
+                    }
+                }
+            }
+            let n = sum_px.max(1) as f64;
+            let mis_pct = (sum_mis as f64 / n) * 100.0;
+            let ref_pct = (sum_ref as f64 / n) * 100.0;
+            let ren_pct = (sum_ren as f64 / n) * 100.0;
+            let kind = if ref_pct > ren_pct + 4.0 {
+                "missing_content"
+            } else if ren_pct > ref_pct + 4.0 {
+                "extra_or_occluding"
+            } else {
+                "shifted_or_wrong_color"
+            };
+            regions.push((mis_pct, c0, r0, c1, r1, kind));
+        }
+    }
+    regions.sort_by(|a, b| b.0.total_cmp(&a.0));
+    regions.truncate(6);
+
+    let mut hotspots = Vec::with_capacity(regions.len());
+    for (mis_pct, c0, r0, c1, r1, kind) in &regions {
+        let bx0 = ((c0 * canvas_w as usize) / GRID_COLS) as u32;
+        let by0 = ((r0 * canvas_h as usize) / GRID_ROWS) as u32;
+        let bx1 = (((c1 + 1) * canvas_w as usize) / GRID_COLS) as u32;
+        let by1 = (((r1 + 1) * canvas_h as usize) / GRID_ROWS) as u32;
+        hotspots.push(json!({
+            "box_px": [bx0, by0, bx1.saturating_sub(bx0), by1.saturating_sub(by0)],
+            "mismatch_pct": (mis_pct * 10.0).round() / 10.0,
+            "kind": kind
+        }));
+
+        // Draw crisp 2px red rectangle outline on overlay image.
+        let ox0 = ((c0 * cmp_w as usize) / GRID_COLS) as u32;
+        let oy0 = ((r0 * cmp_h as usize) / GRID_ROWS) as u32;
+        let ox1 = ((((c1 + 1) * cmp_w as usize) / GRID_COLS) as u32).min(cmp_w - 1);
+        let oy1 = ((((r1 + 1) * cmp_h as usize) / GRID_ROWS) as u32).min(cmp_h - 1);
+        let red = Rgb([220, 28, 28]);
+        for x in ox0..=ox1 {
+            for t in 0..2 {
+                overlay.put_pixel(x, (oy0 + t).min(cmp_h - 1), red);
+                overlay.put_pixel(x, oy1.saturating_sub(t), red);
+            }
+        }
+        for y in oy0..=oy1 {
+            for t in 0..2 {
+                overlay.put_pixel((ox0 + t).min(cmp_w - 1), y, red);
+                overlay.put_pixel(ox1.saturating_sub(t), y, red);
+            }
+        }
+    }
+
+    let summary = json!({
+        "mean_rgb_diff": mean_rgb_diff,
+        "mismatch_pct": mismatch_pct,
+        "ink_iou": ink_iou,
+        "hotspots": hotspots
+    });
+    (overlay, summary)
 }
 
 fn merge_author_spec(prev: Option<Value>, patch: Value) -> Value {
@@ -2672,6 +3066,50 @@ fn run_deterministic_qa(prep: &DirectPagePrep, spec: &Value, inspect: &Value) ->
                 }
             }
         }
+        // Check filled legend swatches or horizontal chart bars colliding with external text labels.
+        let is_filled = s["color"]
+            .as_str()
+            .is_some_and(|c| !c.eq_ignore_ascii_case("none"));
+        let is_rect_bar = matches!(s["preset"].as_str(), Some("rect" | "roundRect"));
+        if !is_connector && is_filled && is_rect_bar {
+            let sx0 = sb[0];
+            let sy0 = sb[1];
+            let sx1 = sb[0] + sb[2];
+            let sy1 = sb[1] + sb[3];
+            let is_swatch = sb[2] <= 26.0 && sb[3] <= 26.0;
+            let is_hbar = sb[2] >= 24.0 && sb[3] >= 6.0 && sb[3] <= 56.0 && sb[2] <= 720.0;
+            if is_swatch || is_hbar {
+                for &(tid, tb) in &boxes {
+                    let tx0 = tb[0];
+                    let ty0 = tb[1];
+                    let tx1 = tb[0] + tb[2];
+                    let ty1 = tb[1] + tb[3];
+                    let ix = sx1.min(tx1) - sx0.max(tx0);
+                    let iy = sy1.min(ty1) - sy0.max(ty0);
+                    if is_swatch && tb[2] >= 35.0 && ix > 1.0 && iy > 3.0 {
+                        hard_issues.push(json!({
+                            "code": "BAR_OVERLAPS_TEXT",
+                            "shape_id": sid,
+                            "text_id": tid,
+                            "fix": format!("Shift legend swatch `{sid}` left or shift `{tid}` x >= {} so they do not overlap", (sx1 + 6.0).round())
+                        }));
+                    } else if is_hbar && iy > 5.0 && ix > 10.0 {
+                        let pokes_right = tx0 < sx1 - 8.0 && tx1 > sx1 + 10.0;
+                        let pokes_left = tx0 < sx0 - 10.0 && tx1 > sx0 + 8.0;
+                        if pokes_right || pokes_left {
+                            hard_issues.push(json!({
+                                "code": "BAR_OVERLAPS_TEXT",
+                                "shape_id": sid,
+                                "text_id": tid,
+                                "shape_box": sb,
+                                "text_box": tb,
+                                "fix": format!("Adjust bar `{sid}` width/position or shift label `{tid}` clear of the bar edge")
+                            }));
+                        }
+                    }
+                }
+            }
+        }
         // Check card/pill/banner edges slicing horizontally across text boxes.
         if !is_connector && sb[2] >= 100.0 && sb[3] >= 28.0 {
             let sy0 = sb[1];
@@ -2718,14 +3156,36 @@ fn run_deterministic_qa(prep: &DirectPagePrep, spec: &Value, inspect: &Value) ->
         .collect::<Vec<_>>()
         .join("|");
     let mut missing_ocr = Vec::new();
+    let mut ocr_single_digits = 0usize;
     for line in &prep.ocr_lines {
         let nl = norm(&line.text);
+        if nl.chars().count() == 1 && nl.chars().all(|c| c.is_ascii_digit()) {
+            ocr_single_digits += 1;
+        }
         if nl.chars().count() >= 2 && !all_norm.contains(&nl) {
             missing_ocr.push(line.text.clone());
         }
     }
     if !missing_ocr.is_empty() {
         warnings.push(json!({ "code": "OCR_LINES_UNMATCHED", "lines": missing_ocr }));
+    }
+    if ocr_single_digits >= 4 {
+        let kept_single_digits = texts
+            .iter()
+            .filter_map(|t| t["text"].as_str())
+            .filter(|t| {
+                let s = t.trim();
+                s.len() == 1 && s.chars().all(|c| c.is_ascii_digit())
+            })
+            .count();
+        if kept_single_digits * 10 < ocr_single_digits * 7 {
+            warnings.push(json!({
+                "code": "NUMERIC_OCR_DROPPED",
+                "ocr_digits": ocr_single_digits,
+                "kept_digits": kept_single_digits,
+                "detail": "Standalone numeric score/axis labels from OCR were dropped — verify against reference."
+            }));
+        }
     }
 
     json!({
@@ -2737,12 +3197,75 @@ fn run_deterministic_qa(prep: &DirectPagePrep, spec: &Value, inspect: &Value) ->
     })
 }
 
+fn build_judge_prompt(
+    prep: &DirectPagePrep,
+    state: &DirectPageState,
+    shared_brief: &str,
+    min_score: u8,
+) -> (Vec<String>, String) {
+    let mut attachments = vec![prep.ref_ruler.clone()];
+    let mut legend_parts = vec!["(1) reference slide with pixel coordinate ruler"];
+    if let Some(r) = &state.last_render_jpg {
+        attachments.push(r.clone());
+        legend_parts.push("(2) rendered editable PPTX slide with the same pixel ruler");
+    }
+    if let Some(d) = &state.last_diff_jpg {
+        attachments.push(d.clone());
+        legend_parts.push("(3) pixel-diff overlay highlighting mismatched regions in red");
+    }
+    if let Some(b) = &state.last_blank_jpg {
+        attachments.push(b.clone());
+        legend_parts.push("(4) text-stripped anti-cheat render (must show zero residual text)");
+    }
+
+    let mut prompt = format!(
+        "Task: Independent visual audit of page `{}` (build round {}/{}, pass threshold: score >= {min_score} and zero hard QA issues).\n\
+        Images: {}.\n\
+        Canvas: `width_px={}`, `height_px={}`.\n\
+        Inspect every red-highlighted diff region and compare Image (2) against Image (1) carefully:\n\
+        - Check all chart bars, diverging bars, progress bars, dot matrices, trend curves, badges, cards, and dividers for exact presence, direction, length, alignment, and color.\n\
+        - Check all titles, labels, footnotes, and numeric values (including single-digit scores beside dot strips/bars) for completeness, contrast, and clean separation from bars/lines/swatches.\n\
+        - Check pictorial artwork/icons for clipping and verify Image (4) shows no residual text.\n\
+        Reply with ONLY one JSON object: {{\"pass\":true/false,\"score\":0..100,\"defects\":[\"[x,y,w,h] ...\"]}}.\n",
+        prep.page_id,
+        state.turn,
+        MAX_BUILD_ROUNDS,
+        legend_parts.join(", "),
+        prep.canvas.width_px,
+        prep.canvas.height_px,
+    );
+
+    if !shared_brief.trim().is_empty() {
+        prompt.push_str("\n[Slide Brief]\n");
+        prompt.push_str(shared_brief.trim());
+        prompt.push('\n');
+    }
+    if let Some(vdiff) = &state.last_visual_diff {
+        prompt.push_str("\n[Objective Pixel Diff vs Reference]\n");
+        prompt.push_str(&serde_json::to_string(vdiff).unwrap_or_default());
+        prompt.push('\n');
+    }
+    if let Some(qa) = &state.last_qa {
+        prompt.push_str("\n[Deterministic QA Report]\n");
+        prompt.push_str(&serde_json::to_string(qa).unwrap_or_default());
+        prompt.push('\n');
+    }
+    if let Some(err) = &state.last_error {
+        prompt.push_str("\n[Previous Judge Output Error]\n");
+        prompt.push_str(err);
+        prompt.push('\n');
+    }
+    (attachments, prompt)
+}
+
 fn build_direct_prompt(
     workspace: &Path,
     prep: &DirectPagePrep,
     state: &DirectPageState,
     phase: &str,
     shared_brief: &str,
+    min_score: u8,
+    max_output_tokens: u32,
 ) -> (Vec<String>, String) {
     let mut attachments = vec![prep.ref_ruler.clone()];
     let ccol = prep.canvas_color.as_deref().unwrap_or("F8F6F1");
@@ -2750,105 +3273,101 @@ fn build_direct_prompt(
     let image_legend = if phase == "build" {
         if let Some(bg) = &prep.bg_preview {
             attachments.push(bg.clone());
-            "Images: (1) reference slide with bold canvas-pixel coordinate ruler along top/left edges (200px major / 100px minor grid), (2) blank artwork background."
+            "Images: (1) reference slide with canvas-pixel coordinate ruler (200px major / 100px minor grid), (2) blank artwork background."
         } else {
-            "Image: (1) reference slide with bold canvas-pixel coordinate ruler along top/left edges (200px major / 100px minor grid). Read exact [x,y,w,h] directly off the ruler!"
+            "Image: (1) reference slide with canvas-pixel coordinate ruler (200px major / 100px minor grid). Measure [x, y, w, h] directly from the ruler."
         }
     } else {
+        let mut parts = vec!["(1) reference slide with pixel ruler"];
         if let Some(r) = &state.last_render_jpg {
             attachments.push(r.clone());
+            parts.push("(2) your rendered editable PPTX slide with the same pixel ruler");
+        }
+        if let Some(d) = &state.last_diff_jpg {
+            attachments.push(d.clone());
+            parts.push("(3) pixel-diff overlay highlighting mismatched regions in red");
         }
         if let Some(b) = &state.last_blank_jpg {
             attachments.push(b.clone());
-            "Images: (1) target reference slide with pixel ruler, (2) your rendered editable PPTX slide WITH THE SAME PIXEL RULER (read exact coordinate deltas directly!), (3) text-stripped anti-cheat render (must show ZERO readable text and clean native cards/shapes + seamless artwork)."
-        } else {
-            "Images: (1) target reference slide with pixel ruler, (2) your rendered editable PPTX slide WITH THE SAME PIXEL RULER."
+            parts.push("(4) text-stripped anti-cheat render (zero residual text)");
         }
+        return build_repair_prompt_body(
+            workspace,
+            prep,
+            state,
+            shared_brief,
+            min_score,
+            max_output_tokens,
+            attachments,
+            &parts.join(", "),
+        );
     };
 
     let has_seeded_ocr = !prep.ocr_lines.is_empty();
-    let mut prompt = if phase == "build" {
-        let mode_note = if prep.is_raw_image {
-            format!(
-                "- RAW-IMAGE MODE: base canvas is solid `#{ccol}` (`clean-canvas.png`). Reconstruct ALL cards, headers, pills, dividers, accent bars, arrows, and connectors as editable `shapes`; put genuine pictorial illustrations, 3D graphics, diagrams, and bullet icons in `artwork` (cropped cleanly from the reference; overlapping OCR text + rotated quads are auto-inpainted seamlessly and uniform outer backdrop becomes transparent!).\n\
-                - CRITICAL: NEVER put pure text labels or whole text cards into `artwork`! Cards/headers/bars/dividers/connectors belong in `shapes`. Only pictorial graphics, 3D illustrations, flywheels + funnels, sunbursts, scales, brains, and small icons belong in `artwork` (max 40% slide area each).\n\
-                - Z-ORDER: container `shapes` automatically paint BEHIND `artwork`, while smaller overlay shapes sitting over larger artwork paint ABOVE; set explicit `z` (`-20..20`) whenever needed.\n"
-            )
-        } else {
-            "- PAIRED BACKGROUND MODE: blank artwork background is already supplied; focus on exact native `texts` (plus any optional `shapes` if needed).\n".into()
-        };
-        let text_schema_note = if has_seeded_ocr {
-            "- PRE-LOADED OCR TEXTS: `t01..tN` listed below are ALREADY loaded onto the canvas at their exact measured OCR coordinates, colors, font sizes, and tilt `rotation`! Do NOT re-emit unchanged text boxes. Instead emit ONLY `upsert_texts` (and optional `remove_texts`) to: (a) fix OCR typos (e.g. `Saas`->`SaaS`, `Agentos`->`AgentOS`), (b) set `bold:true`/`italic:true`/`align:\"center\"` where visually needed, (c) upgrade mixed-color lines to inline `runs` (keeping exact OCR `box` & `size_pt` so nothing clips off the right edge!), or (d) add any line OCR missed.\n"
-        } else {
-            "- Text: emit full `texts` array; keep every title/subtitle/label/bullet verbatim, `wrap:false` for single lines, `runs` for mixed-color lines, `font:\"Noto Sans SC\"`.\n"
-        };
-        let schema_block = if has_seeded_ocr {
-            "Schema (return ONE compact minified JSON object):\n\
-            {\n\
-              \"upsert_texts\": [\n\
-                {\"id\":\"t01\",\"bold\":true},\n\
-                {\"id\":\"t18\",\"bold\":true,\"runs\":[{\"text\":\"AAIF\",\"color\":\"C49732\"},{\"text\":\" body \",\"color\":\"1A1A1A\"},{\"text\":\"OAOSF\",\"color\":\"C49732\"}]}\n\
-              ],\n\
-              \"remove_texts\": [],\n\
-              \"shapes\": [\n\
-                {\"id\":\"sh01\",\"preset\":\"roundRect\",\"box\":[x,y,w,h],\"color\":\"FFFFFF\",\"border_color\":\"C9A227\",\"border_pt\":1.5,\"corner_radius_pt\":8,\"z\":-10},\n\
-                {\"id\":\"conn01\",\"box\":[x,y,w,h],\"color\":\"none\",\"border_color\":\"C9A227\",\"border_pt\":1.5,\"path\":\"M 0 0 L 80 0 L 120 40\",\"dash\":\"solid\",\"tail_end\":\"triangle\"}\n\
-              ],\n\
-              \"artwork\": [\n\
-                {\"id\":\"art01\",\"box\":[x,y,w,h],\"source_crop\":[x,y,w,h],\"basis\":\"complete central illustration including funnels/icons/curved rim caption\"}\n\
-              ]\n\
-            }\n"
-        } else {
-            "Schema (return ONE compact minified JSON object):\n\
-            {\n\
-              \"texts\": [\n\
-                {\"id\":\"t01\",\"text\":\"...\",\"box\":[x,y,w,h],\"size_pt\":28,\"color\":\"1A1A1A\",\"bold\":true,\"italic\":false,\"align\":\"left\",\"wrap\":false,\"rotation\":0}\n\
-              ],\n\
-              \"shapes\": [...],\n\
-              \"artwork\": [...]\n\
-            }\n"
-        };
+    let mode_note = if prep.is_raw_image {
         format!(
-            "Task: Build page `{}` as a pixel-faithful, genuinely editable 16:9 PowerPoint slide.\n\
-            {image_legend}\n\
-            Canvas: `width_px={}`, `height_px={}`, `width_in={:.4}`, `height_in={:.4}`. Every `box` is `[left_x, top_y, width, height]` in canvas pixels (NOT `[x1, y1, x2, y2]` and NOT `[right_x, ...]`).\n\
-            {mode_note}\
-            {text_schema_note}\
-            {schema_block}\
-            Key rules:\n\
-            - Shapes: presets include `rect`, `roundRect`, `ellipse`, `rightArrow`, `leftArrow`, `upArrow`, `downArrow`, `triangle`, `chevron`, `donut`, `diamond`, `line`; or use `path` (`M x y L x y C ... Z` in local `[0..w,0..h]`) with `color:\"none\"` for connectors, bent wires, arcs, and brackets! Use `preset:\"rect\"` for sharp-cornered dark banners, vertical accent bars, and divider lines. For right-side connectors pointing left into a center diagram, set `left_x` to the LEFT endpoint (at the diagram) and draw `M w 0 L 0 0` so the connector sits BETWEEN the card and diagram without crossing card text!\n\
-            - Repeated micro-shapes (dot/rating matrices, tiled indicators, grid cells): NEVER emit >30 individual repetitive shapes! Use ONE shape with `\"repeat\":{{\"cols\":5,\"rows\":1,\"dx\":20,\"dy\":0,\"filled\":4,\"empty_color\":\"none\",\"empty_border_color\":\"9E978E\"}}` (or optional `\"colors\":[...]`) and pure Rust expands it into crisp editable vectors.\n\
-            - Artwork: measure the COMPLETE outer bounds of each illustration/diagram/funnel/spokes/icons from the ruler (leave ~12px margin around ALL outer elements such as funnels, bottom icons, and curved arc text so NOTHING is clipped!). Include small bullet icons as individual `artwork` crops if present.\n",
-            prep.page_id,
-            prep.canvas.width_px,
-            prep.canvas.height_px,
-            prep.canvas.width_in,
-            prep.canvas.height_in,
+            "- Raw-image mode: base canvas is solid `#{ccol}`. Reconstruct cards, headers, pills, dividers, bars, chart marks, arrows, and connectors as editable `shapes` so users can edit data and colors in PowerPoint; place pictorial illustrations, 3D graphics, and line-art icons in `artwork` (overlapping text is auto-inpainted and uniform outer backdrop becomes transparent; max 40% slide area each).\n\
+            - Z-order: container shapes automatically paint behind artwork, while smaller overlay shapes over larger artwork paint above; set explicit `z` (`-20..20`) whenever layering matters.\n"
         )
     } else {
-        format!(
-            "Task: Self-review and polish page `{}` ({phase}).\n\
-            {image_legend}\n\
-            Canvas: `width_px={}`, `height_px={}`.\n\
-            Compare Image (2) and Image (3) directly against Image (1) reference:\n\
-            1. Check ALL text: exact wording/punctuation/numbers, multi-color `runs`, bold/italic, tilted `rotation` on 3D faces, font size, alignment, and ZERO overlap with vertical accent bars, icons, or card borders.\n\
-            2. Check ALL shapes against the 200px ruler gridlines on Image (1) vs Image (2): exact card widths/heights/edges (cards must NOT cross center dividers or sit >25px off reference positions!), rounded vs square corners, header bars, divider lines, vertical accent bars (e.g. gold left stripe on dark banners), arrows, and connectors (NEVER crossing text!).\n\
-            3. Check ALL artwork & icons in BOTH Image (2) and Image (3): NOTHING clipped/chopped at crop edges (e.g. flywheel tops, all 4 funnels, spokes, icons, curved rim text), NO leaked card-border fragments inside artwork crops, NO missing bullet icons, and ZERO readable text left in Image (3).\n\
-            4. Fix ALL deterministic QA `hard_issues` and real `warnings` below.\n\
-            - Keep reasoning to at most 3 short bullets; do NOT re-check every coordinate one by one. If the slide is visually faithful and has zero `hard_issues`, immediately reply ONLY `{{\"done\":true}}`.\n\
-            - Otherwise reply ONLY ONE compact JSON delta patch fixing ALL remaining issues at once:\n\
-              {{\"upsert_texts\":[...],\"remove_texts\":[...],\"upsert_shapes\":[...],\"remove_shapes\":[...],\"upsert_artwork\":[...],\"remove_artwork\":[...]}}\n\
-              (Items merge by `id` — include only changed fields on existing IDs, or full fields for new IDs.)\n",
-            prep.page_id, prep.canvas.width_px, prep.canvas.height_px,
-        )
+        "- Paired-background mode: blank artwork background is supplied; focus on exact native `texts` plus optional `shapes`.\n".into()
     };
+    let text_schema_note = if has_seeded_ocr {
+        "- Pre-loaded OCR texts: `t01..tN` below are already placed at their measured coordinates, colors, sizes, and rotation. Emit only `upsert_texts` (and `remove_texts` only for genuine OCR garbage — keep real numeric scores, axis ticks, and labels!) to fix typos, apply bold/italic/alignment, add inline `runs` for mixed-color text, ensure high contrast on dark bars, or add any text OCR missed.\n"
+    } else {
+        "- Text: emit full `texts` array keeping all wording and numbers verbatim, `wrap:false` for single lines, `runs` for mixed-color lines, `font:\"Noto Sans SC\"`.\n"
+    };
+    let schema_block = if has_seeded_ocr {
+        "Schema (return one valid minified JSON object):\n\
+        {\n\
+          \"upsert_texts\": [\n\
+            {\"id\":\"t01\",\"bold\":true},\n\
+            {\"id\":\"t18\",\"bold\":true,\"runs\":[{\"text\":\"AAIF\",\"color\":\"C49732\"},{\"text\":\" body \",\"color\":\"1A1A1A\"}]}\n\
+          ],\n\
+          \"remove_texts\": [],\n\
+          \"shapes\": [\n\
+            {\"id\":\"sh01\",\"preset\":\"roundRect\",\"box\":[x,y,w,h],\"color\":\"FFFFFF\",\"border_color\":\"C9A227\",\"border_pt\":1.5,\"corner_radius_pt\":8,\"z\":-10},\n\
+            {\"id\":\"dots1\",\"preset\":\"ellipse\",\"box\":[x,y,14,14],\"color\":\"2D5A7B\",\"repeat\":{\"cols\":5,\"dx\":20,\"filled\":4,\"empty_color\":\"none\",\"empty_border_color\":\"9E978E\"}},\n\
+            {\"id\":\"conn01\",\"box\":[x,y,w,h],\"color\":\"none\",\"border_color\":\"C9A227\",\"border_pt\":1.5,\"path\":\"M 0 0 L 80 0 L 120 40\",\"dash\":\"solid\",\"tail_end\":\"triangle\"}\n\
+          ],\n\
+          \"artwork\": [\n\
+            {\"id\":\"art01\",\"box\":[x,y,w,h],\"source_crop\":[x,y,w,h],\"basis\":\"complete illustration or icon\"}\n\
+          ]\n\
+        }\n"
+    } else {
+        "Schema (return one valid minified JSON object):\n\
+        {\n\
+          \"texts\": [\n\
+            {\"id\":\"t01\",\"text\":\"...\",\"box\":[x,y,w,h],\"size_pt\":28,\"color\":\"1A1A1A\",\"bold\":true,\"italic\":false,\"align\":\"left\",\"wrap\":false,\"rotation\":0}\n\
+          ],\n\
+          \"shapes\": [...],\n\
+          \"artwork\": [...]\n\
+        }\n"
+    };
+
+    let mut prompt = format!(
+        "Task: Build page `{}` (round 1/{MAX_BUILD_ROUNDS}, max_output_tokens={max_output_tokens}, target judge score >= {min_score}).\n\
+        {image_legend}\n\
+        Canvas: `width_px={}`, `height_px={}`, `width_in={:.4}`, `height_in={:.4}`. Every `box` is `[left_x, top_y, width, height]` in canvas pixels.\n\
+        {mode_note}\
+        {text_schema_note}\
+        {schema_block}\
+        Guidelines:\n\
+        - Shapes: presets include `rect`, `roundRect`, `ellipse`, `rightArrow`, `leftArrow`, `upArrow`, `downArrow`, `triangle`, `chevron`, `donut`, `diamond`, `line`, plus custom Bézier `path` (`M x y L x y C ... Z` in local `[0..w,0..h]`) with `color:\"none\"` for curves, connectors, and trend lines. Match chart bar start/end positions accurately against the pixel ruler and leave clear space between bars/legend swatches and adjacent text labels.\n\
+        - Repeated micro-shapes (dot/rating matrices, tiled indicators, grid cells): represent each row/grid with one shape using `\"repeat\":{{\"cols\":5,\"rows\":1,\"dx\":20,\"dy\":0,\"filled\":4,\"empty_color\":\"none\",\"empty_border_color\":\"9E978E\"}}` (or optional `\"colors\":[...]`) so pure Rust expands them into crisp editable vectors.\n\
+        - Artwork: measure the full outer bounds of each pictorial illustration or icon with ~12px margin so nothing is clipped.\n",
+        prep.page_id,
+        prep.canvas.width_px,
+        prep.canvas.height_px,
+        prep.canvas.width_in,
+        prep.canvas.height_in,
+    );
 
     if !shared_brief.trim().is_empty() {
         prompt.push_str("\n[Instructions]\n");
         prompt.push_str(shared_brief.trim());
         prompt.push('\n');
     }
-
     if prep
         .inputs_excerpt
         .as_object()
@@ -2858,31 +3377,72 @@ fn build_direct_prompt(
         prompt.push_str(&serde_json::to_string(&prep.inputs_excerpt).unwrap_or_default());
         prompt.push('\n');
     }
-
-    if phase == "build" {
-        if has_seeded_ocr {
-            let seeded = seed_ocr_author(prep);
-            prompt.push_str("\n[Pre-loaded OCR Texts (t01..tN — ALREADY placed on canvas at exact OCR coordinates; only send upsert_texts/remove_texts for edits!)]\n");
-            prompt.push_str(&serde_json::to_string(&seeded["texts"]).unwrap_or_default());
-            prompt.push('\n');
-        }
-    } else {
-        if let Some(qa) = &state.last_qa {
-            prompt.push_str("\n[Deterministic QA Report]\n");
-            prompt.push_str(&serde_json::to_string(qa).unwrap_or_default());
-            prompt.push('\n');
-        }
-        if let Some(ap) = &state.last_author_path
-            && let Ok(raw) = fs::read_to_string(workspace.join(ap))
-        {
-            prompt.push_str("\n[Your Current Slide JSON]\n");
-            prompt.push_str(&raw);
-            prompt.push('\n');
-        }
+    if has_seeded_ocr {
+        let seeded = seed_ocr_author(prep);
+        prompt.push_str("\n[Pre-loaded OCR Texts (t01..tN — already placed on canvas; send only upsert_texts/remove_texts for edits)]\n");
+        prompt.push_str(&serde_json::to_string(&seeded["texts"]).unwrap_or_default());
+        prompt.push('\n');
+    }
+    if let Some(err) = &state.last_error {
+        prompt.push_str("\n[Previous Build/Parse Error]\n");
+        prompt.push_str(err);
+        prompt.push('\n');
     }
 
+    (attachments, prompt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_repair_prompt_body(
+    workspace: &Path,
+    prep: &DirectPagePrep,
+    state: &DirectPageState,
+    shared_brief: &str,
+    min_score: u8,
+    max_output_tokens: u32,
+    attachments: Vec<String>,
+    legend: &str,
+) -> (Vec<String>, String) {
+    let next_round = (state.turn + 1).min(MAX_BUILD_ROUNDS);
+    let mut prompt = format!(
+        "Task: Repair page `{}` based on the independent visual judge feedback and red pixel-diff overlay (build round {next_round}/{MAX_BUILD_ROUNDS}, max_output_tokens={max_output_tokens}, target judge score >= {min_score} and zero hard QA issues).\n\
+        Images: {legend}.\n\
+        Canvas: `width_px={}`, `height_px={}`.\n\
+        Fix every judge defect, red diff hotspot, and hard QA issue in one complete delta patch (your repaired slide will be re-verified by the independent visual judge):\n\
+        {{\"upsert_texts\":[...],\"remove_texts\":[...],\"upsert_shapes\":[...],\"remove_shapes\":[...],\"upsert_artwork\":[...],\"remove_artwork\":[...]}}\n\
+        (Items merge by `id`; send only changed fields on existing IDs, or full fields for new IDs.)\n",
+        prep.page_id, prep.canvas.width_px, prep.canvas.height_px,
+    );
+
+    if !shared_brief.trim().is_empty() {
+        prompt.push_str("\n[Instructions]\n");
+        prompt.push_str(shared_brief.trim());
+        prompt.push('\n');
+    }
+    if let Some(judge) = &state.last_judge {
+        prompt.push_str("\n[Independent Judge Verdict — address every defect]\n");
+        prompt.push_str(&serde_json::to_string(judge).unwrap_or_default());
+        prompt.push('\n');
+    }
+    if let Some(vdiff) = &state.last_visual_diff {
+        prompt.push_str("\n[Objective Pixel Diff Hotspots]\n");
+        prompt.push_str(&serde_json::to_string(vdiff).unwrap_or_default());
+        prompt.push('\n');
+    }
+    if let Some(qa) = &state.last_qa {
+        prompt.push_str("\n[Deterministic QA Report]\n");
+        prompt.push_str(&serde_json::to_string(qa).unwrap_or_default());
+        prompt.push('\n');
+    }
+    if let Some(ap) = &state.last_author_path
+        && let Ok(raw) = fs::read_to_string(workspace.join(ap))
+    {
+        prompt.push_str("\n[Current Slide JSON]\n");
+        prompt.push_str(&raw);
+        prompt.push('\n');
+    }
     if let Some(err) = &state.last_error {
-        prompt.push_str("\n[Previous Build/Parse Error — fix completely]\n");
+        prompt.push_str("\n[Previous Build/Parse Error]\n");
         prompt.push_str(err);
         prompt.push('\n');
     }
@@ -2902,12 +3462,34 @@ pub fn finalize_direct(
     let mut merged_styles = Map::new();
     let mut merged_pages = Vec::with_capacity(page_ids.len());
     let mut canvas: Option<Value> = None;
+    let mut audit_rows = Vec::with_capacity(page_ids.len());
+    let mut approved_slides = 0usize;
+    let mut unapproved_slides = Vec::new();
 
     let combined_dir_rel = format!(".octos/direct/{short_id}/assembled");
     fs::create_dir_all(workspace.join(&combined_dir_rel))?;
 
     for pid in page_ids {
         let state = load_state(workspace, short_id, pid);
+        if state.approved {
+            approved_slides += 1;
+        } else {
+            unapproved_slides.push(pid.clone());
+        }
+        let hard_issues = state
+            .last_qa
+            .as_ref()
+            .and_then(|q| q["hard_issues"].as_array())
+            .map(Vec::len)
+            .unwrap_or(0);
+        audit_rows.push(json!({
+            "id": pid,
+            "approved": state.approved,
+            "build_rounds": state.turn,
+            "hard_issues": hard_issues,
+            "judge": state.last_judge,
+            "visual_diff": state.last_visual_diff
+        }));
         let spec_rel = state
             .last_spec_path
             .ok_or_else(|| eyre!("page `{pid}` has no built spec to assemble"))?;
@@ -3010,13 +3592,16 @@ pub fn finalize_direct(
         .collect();
 
     Ok(json!({
-        "status": "assembled",
+        "status": if unapproved_slides.is_empty() { "assembled" } else { "assembled_with_unapproved_slides" },
         "mode": "direct",
         "deliverable": deliverable,
         "slide_count": page_ids.len(),
+        "approved_slides": approved_slides,
+        "unapproved_slides": unapproved_slides,
         "render_dir": render_dir,
         "rendered_slides": rendered_slides,
-        "font_summary": inspect["font_summary"]
+        "font_summary": inspect["font_summary"],
+        "pages": audit_rows
     }))
 }
 
@@ -3209,5 +3794,148 @@ mod tests {
         })];
         let expanded = expand_repeated_shapes(&shapes);
         assert_eq!(expanded.len(), MAX_REPEAT_INSTANCES);
+    }
+
+    #[test]
+    fn compute_visual_diff_flags_missing_bar_and_extra_block() {
+        let bg = [248u8, 246, 241];
+        let mut reference = RgbImage::from_pixel(640, 360, Rgb(bg));
+        // Reference has a dark teal bar on the right half.
+        for y in 120..180 {
+            for x in 360..580 {
+                reference.put_pixel(x, y, Rgb([60, 90, 96]));
+            }
+        }
+        // Identical render -> zero hotspots, ink_iou == 1.0.
+        let (_, same) = compute_visual_diff(&reference, &reference, 1280, 720, bg);
+        assert_eq!(same["mismatch_pct"], 0.0);
+        assert_eq!(same["ink_iou"], 1.0);
+        assert!(same["hotspots"].as_array().unwrap().is_empty());
+
+        // Missing right bar + stray dark block on bottom-left.
+        let mut broken = RgbImage::from_pixel(640, 360, Rgb(bg));
+        for y in 260..320 {
+            for x in 40..180 {
+                broken.put_pixel(x, y, Rgb([120, 60, 58]));
+            }
+        }
+        let (_, diff) = compute_visual_diff(&reference, &broken, 1280, 720, bg);
+        assert!(diff["mismatch_pct"].as_f64().unwrap() > 2.0);
+        assert_eq!(diff["ink_iou"], 0.0);
+        let spots = diff["hotspots"].as_array().unwrap();
+        assert!(
+            spots.iter().any(|s| s["kind"] == "missing_content"),
+            "expected missing_content hotspot: {diff}"
+        );
+        assert!(
+            spots.iter().any(|s| s["kind"] == "extra_or_occluding"),
+            "expected extra_or_occluding hotspot: {diff}"
+        );
+    }
+
+    #[test]
+    fn qa_flags_bar_and_swatch_overlapping_text_without_flagging_enclosed_badge() {
+        let prep = DirectPagePrep {
+            page_id: "P08".into(),
+            ref_path: "ref.png".into(),
+            ref_sha256: "abc".into(),
+            bg_path: "bg.png".into(),
+            bg_sha256: "def".into(),
+            is_raw_image: true,
+            canvas_color: Some("F8F6F1".into()),
+            canvas: CanvasSpec {
+                width_px: 1344.0,
+                height_px: 756.0,
+                width_in: 13.3333,
+                height_in: 7.5,
+            },
+            ref_ruler: "ref-ruler.jpg".into(),
+            bg_preview: None,
+            ocr_lines: vec![
+                MeasuredLine {
+                    text: "5".into(),
+                    box_px: [300.0, 200.0, 14.0, 18.0],
+                    color: "1A1A1A".into(),
+                    approx_pt: 12.0,
+                    rotation: 0.0,
+                    quad: None,
+                },
+                MeasuredLine {
+                    text: "4".into(),
+                    box_px: [400.0, 200.0, 14.0, 18.0],
+                    color: "1A1A1A".into(),
+                    approx_pt: 12.0,
+                    rotation: 0.0,
+                    quad: None,
+                },
+                MeasuredLine {
+                    text: "3".into(),
+                    box_px: [500.0, 200.0, 14.0, 18.0],
+                    color: "1A1A1A".into(),
+                    approx_pt: 12.0,
+                    rotation: 0.0,
+                    quad: None,
+                },
+                MeasuredLine {
+                    text: "1".into(),
+                    box_px: [600.0, 200.0, 14.0, 18.0],
+                    color: "1A1A1A".into(),
+                    approx_pt: 12.0,
+                    rotation: 0.0,
+                    quad: None,
+                },
+            ],
+            inputs_excerpt: Value::Null,
+        };
+        let spec = json!({
+            "styles": { "s": { "size_pt": 12.0, "wrap": false, "bold": false } },
+            "pages": [{
+                "texts": [
+                    { "id": "t_leg", "text": "Revenue ($bn)", "style": "s", "box": [110.0, 100.0, 140.0, 20.0] },
+                    { "id": "t_val", "text": "$137.8bn (+41%)", "style": "s", "box": [380.0, 200.0, 160.0, 22.0] },
+                    { "id": "t_badge", "text": "41.3%", "style": "s", "box": [820.0, 202.0, 56.0, 20.0] }
+                ],
+                "native_shapes": [
+                    { "id": "swatch", "preset": "rect", "color": "3F5359", "box": [104.0, 102.0, 16.0, 16.0] },
+                    { "id": "hbar", "preset": "rect", "color": "3F5359", "box": [200.0, 198.0, 210.0, 24.0] },
+                    { "id": "pill", "preset": "roundRect", "color": "3F5359", "box": [808.0, 196.0, 80.0, 32.0] }
+                ]
+            }]
+        });
+        let qa = run_deterministic_qa(&prep, &spec, &Value::Null);
+        let issues = qa["hard_issues"].as_array().unwrap();
+        assert!(
+            issues
+                .iter()
+                .any(|i| i["code"] == "BAR_OVERLAPS_TEXT" && i["shape_id"] == "swatch"),
+            "expected swatch collision: {qa}"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i["code"] == "BAR_OVERLAPS_TEXT" && i["shape_id"] == "hbar"),
+            "expected hbar collision: {qa}"
+        );
+        assert!(
+            !issues.iter().any(|i| i["shape_id"] == "pill"),
+            "centered badge pill must not false-positive: {qa}"
+        );
+        let warnings = qa["warnings"].as_array().unwrap();
+        assert!(
+            warnings.iter().any(|w| w["code"] == "NUMERIC_OCR_DROPPED"),
+            "expected NUMERIC_OCR_DROPPED warning: {qa}"
+        );
+    }
+
+    #[test]
+    fn repair_effort_escalates_cleanly() {
+        assert_eq!(escalate_repair_effort("off", 0), "off");
+        assert_eq!(escalate_repair_effort("off", 1), "low");
+        assert_eq!(escalate_repair_effort("off", 2), "medium");
+        assert_eq!(escalate_repair_effort("low", 0), "low");
+        assert_eq!(escalate_repair_effort("low", 1), "medium");
+        assert_eq!(escalate_repair_effort("medium", 1), "high");
+        assert_eq!(judge_effort_for("off"), "low");
+        assert_eq!(judge_effort_for("medium"), "medium");
     }
 }
