@@ -20,7 +20,7 @@
 //! 4. **Finalize (pure Rust, ~1s):** merges all page specs into one multi-slide
 //!    DeckCraft presentation and writes the final `.pptx` + preview PNGs.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
@@ -42,11 +42,14 @@ const MAX_TURNS: u32 = 3;
 const MAX_ATTEMPTS: u32 = 5;
 const MAX_INLINE_INPUT_BYTES: usize = 48 * 1024;
 const MAX_ERROR_CHARS: usize = 2000;
+const MAX_NEXT_JOBS_BYTES: usize = 180_000;
+const MAX_REPEAT_INSTANCES: usize = 256;
 
 const DIRECT_SYSTEM_PROMPT: &str = "\
 You are an expert presentation engineer building pixel-faithful, genuinely editable 16:9 PowerPoint slides directly on the pure-Rust DeckCraft engine.\n\
-Keep internal reasoning short and decisive (under 300 words — round coordinates to the nearest 5px, do NOT agonize over 1px decimals) and output ONLY one valid JSON object with no markdown fences.\n\
-You have full vector expressiveness: inline multi-color text `runs`, rotated/slanted labels, custom Bézier `path` (`M/L/C/Q/Z`), dashes, arrowheads, transparent fills (`color:\"none\"`), `z`-order, and auto-inpainted transparent `artwork` crops.\n\
+Keep internal reasoning brief and decisive (under 150 words — round coordinates to the nearest 5px, NEVER re-verify every coordinate pixel-by-pixel or loop on self-checks; on polish turns spend at most 3 short bullets and immediately reply {\"done\":true} if visually aligned and hard_issues is empty) and output ONLY one valid JSON object with no markdown fences.\n\
+You have full vector expressiveness: inline multi-color text `runs`, rotated/slanted labels, custom Bézier `path` (`M/L/C/Q/Z`), dashes, arrowheads, transparent fills (`color:\"none\"`), `z`-order, compact `repeat` arrays for dot/rating matrices or grids, and auto-inpainted transparent `artwork` crops.\n\
+Token-budget rule: NEVER emit >30 repetitive micro-shapes (dot matrices, rating circles, dense tick grids) individually — represent each row/grid with ONE shape using `repeat` (or a clean `artwork` crop).\n\
 Be faithful to every word, number, color, slant, divider, connector, card, and illustration in the reference slide.";
 
 /// 5x7 crisp bitmap glyphs for digits `0..=9` used to draw the coordinate ruler.
@@ -824,7 +827,9 @@ fn expected_reply_path(short_id: &str, page_id: &str, attempts: u32) -> String {
 
 /// Phase A + B of `workflow_driver(op="next")` in `direct` mode:
 /// 1. Process any newly written page replies in parallel (build + render + QA);
-/// 2. Emit single-owner jobs for any pages not yet `done`.
+/// 2. Emit single-owner jobs for unfinished pages, respecting `exclude_items`,
+///    `limit`, and a byte cap so large decks never hit MCP payload truncation.
+#[allow(clippy::too_many_arguments)]
 pub fn step_direct(
     workspace: &Path,
     short_id: &str,
@@ -832,6 +837,9 @@ pub fn step_direct(
     page_ids: &[String],
     shared_brief: &str,
     effort: &str,
+    temperature: f64,
+    limit: Option<usize>,
+    exclude_items: &HashSet<String>,
 ) -> Result<Value> {
     // Phase A: consume completed replies in parallel.
     let mut pending: Vec<(String, DirectPageState, String)> = Vec::new();
@@ -870,6 +878,9 @@ pub fn step_direct(
 
     // Phase B: build next jobs for unfinished pages.
     let mut jobs = Vec::new();
+    let mut jobs_bytes = 0usize;
+    let mut excluded_unfinished = 0usize;
+    let mut has_more = false;
     let mut page_summaries = Vec::with_capacity(page_ids.len());
     let mut all_done = true;
 
@@ -893,6 +904,14 @@ pub fn step_direct(
             continue;
         }
         all_done = false;
+        if exclude_items.contains(pid.as_str()) {
+            excluded_unfinished += 1;
+            continue;
+        }
+        if limit.is_some_and(|max| jobs.len() >= max) {
+            has_more = true;
+            continue;
+        }
         let prep = load_prep(workspace, short_id, pid)?;
         let phase = match state.turn {
             0 => "build",
@@ -902,9 +921,9 @@ pub fn step_direct(
         let (attachments, prompt) =
             build_direct_prompt(workspace, &prep, &state, phase, shared_brief);
         let output_path = expected_reply_path(short_id, pid, state.attempts);
-        let max_out = 12288u32;
+        let max_out = 16384u32;
 
-        jobs.push(json!({
+        let job = json!({
             "item": pid,
             "phase": phase,
             "role": "author",
@@ -917,15 +936,24 @@ pub fn step_direct(
             "max_model_calls": 1,
             "fresh_session": true,
             "effort": effort,
+            "temperature": temperature,
             "max_output_tokens": max_out,
             "output_path": output_path,
             "state_key": format!("direct:{pid}:{phase}:a{}", state.attempts)
-        }));
+        });
+        let est_bytes = serde_json::to_string(&job).map_or(0, |s| s.len());
+        if !jobs.is_empty() && jobs_bytes + est_bytes > MAX_NEXT_JOBS_BYTES {
+            has_more = true;
+            continue;
+        }
+        jobs_bytes += est_bytes;
+        jobs.push(job);
     }
 
     Ok(json!({
         "done": all_done,
-        "blocked": !all_done && jobs.is_empty(),
+        "blocked": !all_done && jobs.is_empty() && excluded_unfinished == 0,
+        "has_more": has_more,
         "jobs": jobs,
         "summary": {
             "mode": "direct",
@@ -1833,11 +1861,12 @@ fn author_to_runtime_spec(
         bail!("slide spec produced zero valid text boxes");
     }
 
-    // Normalize native vector shapes (full DrawingML primitives).
+    // Normalize native vector shapes (full DrawingML primitives + pure-Rust `repeat` expansion).
     let mut used_layer_ids = BTreeSet::new();
     let mut clean_shapes = Vec::new();
     if let Some(raw_shapes) = author.get("shapes").and_then(Value::as_array) {
-        for (idx, sval) in raw_shapes.iter().enumerate() {
+        let expanded_shapes = expand_repeated_shapes(raw_shapes);
+        for (idx, sval) in expanded_shapes.iter().enumerate() {
             let Some(sobj) = sval.as_object() else {
                 continue;
             };
@@ -2275,6 +2304,143 @@ fn normalize_style(sobj: &Map<String, Value>) -> Value {
     })
 }
 
+pub(crate) fn expand_repeated_shapes(raw_shapes: &[Value]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(raw_shapes.len());
+    for (shape_idx, sval) in raw_shapes.iter().enumerate() {
+        let Some(sobj) = sval.as_object() else {
+            continue;
+        };
+        let Some(robj) = sobj.get("repeat").and_then(Value::as_object) else {
+            out.push(sval.clone());
+            continue;
+        };
+        let Some(raw_box) = sobj
+            .get("box")
+            .and_then(Value::as_array)
+            .filter(|a| a.len() == 4)
+        else {
+            out.push(sval.clone());
+            continue;
+        };
+        let (Some(x), Some(y), Some(w), Some(h)) = (
+            raw_box[0].as_f64(),
+            raw_box[1].as_f64(),
+            raw_box[2].as_f64(),
+            raw_box[3].as_f64(),
+        ) else {
+            out.push(sval.clone());
+            continue;
+        };
+        if ![x, y, w, h].iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        let cols = robj
+            .get("cols")
+            .or_else(|| robj.get("count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, MAX_REPEAT_INSTANCES as u64) as usize;
+        let rows = robj
+            .get("rows")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, MAX_REPEAT_INSTANCES as u64) as usize;
+        let dx = robj
+            .get("dx")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(w);
+        let dy = robj
+            .get("dy")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(h);
+        let filled = robj
+            .get("filled")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let per_item_colors = robj.get("colors").and_then(Value::as_array);
+        let empty_border_color = robj
+            .get("empty_border_color")
+            .or_else(|| robj.get("empty_stroke"))
+            .and_then(Value::as_str);
+        let empty_border_pt = robj
+            .get("empty_border_pt")
+            .or_else(|| robj.get("empty_stroke_pt"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let empty_color = robj
+            .get("empty_color")
+            .or_else(|| robj.get("empty_fill"))
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| {
+                if empty_border_color.is_some_and(|c| {
+                    let l = c.trim().to_ascii_lowercase();
+                    !l.is_empty() && l != "none" && l != "transparent"
+                }) {
+                    "none"
+                } else {
+                    "E5E0D8"
+                }
+            });
+
+        let base_id = sobj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("sh{:02}", shape_idx + 1));
+
+        let mut base = sobj.clone();
+        base.remove("repeat");
+
+        let mut emitted = 0usize;
+        for r in 0..rows {
+            for c in 0..cols {
+                if emitted >= MAX_REPEAT_INSTANCES {
+                    break;
+                }
+                let mut inst = base.clone();
+                let id = if rows == 1 {
+                    format!("{base_id}_{c}")
+                } else {
+                    format!("{base_id}_r{r}_c{c}")
+                };
+                inst.insert("id".into(), json!(id));
+                inst.insert(
+                    "box".into(),
+                    json!([x + (c as f64) * dx, y + (r as f64) * dy, w, h]),
+                );
+                if let Some(col) = per_item_colors
+                    .and_then(|arr| arr.get(emitted))
+                    .and_then(Value::as_str)
+                {
+                    inst.remove("fill");
+                    inst.insert("color".into(), json!(col));
+                } else if filled.is_some_and(|f| emitted >= f) {
+                    inst.remove("fill");
+                    inst.insert("color".into(), json!(empty_color));
+                    if let Some(ebc) = empty_border_color {
+                        inst.remove("stroke");
+                        inst.insert("border_color".into(), json!(ebc));
+                    }
+                    if let Some(ebpt) = empty_border_pt {
+                        inst.remove("stroke_pt");
+                        inst.insert("border_pt".into(), json!(ebpt));
+                    }
+                }
+                out.push(Value::Object(inst));
+                emitted += 1;
+            }
+            if emitted >= MAX_REPEAT_INSTANCES {
+                break;
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn normalize_shape_preset(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "rect" | "rectangle" | "box" | "bar" => "rect",
@@ -2484,7 +2650,12 @@ fn run_deterministic_qa(prep: &DirectPagePrep, spec: &Value, inspect: &Value) ->
                 s["preset"].as_str(),
                 Some("line" | "straightConnector1" | "bentConnector3" | "curvedConnector3")
             )
-            || (s["color"].as_str() == Some("none") && sb[2].min(sb[3]) <= 45.0);
+            || (s["color"].as_str() == Some("none")
+                && !matches!(
+                    s["preset"].as_str(),
+                    Some("ellipse" | "donut" | "diamond" | "triangle" | "star5")
+                )
+                && sb[2].min(sb[3]) <= 45.0);
         if is_connector {
             for &(tid, tb) in &boxes {
                 let ix = (sb[0] + sb[2]).min(tb[0] + tb[2] - 4.0) - sb[0].max(tb[0] + 4.0);
@@ -2646,6 +2817,7 @@ fn build_direct_prompt(
             {schema_block}\
             Key rules:\n\
             - Shapes: presets include `rect`, `roundRect`, `ellipse`, `rightArrow`, `leftArrow`, `upArrow`, `downArrow`, `triangle`, `chevron`, `donut`, `diamond`, `line`; or use `path` (`M x y L x y C ... Z` in local `[0..w,0..h]`) with `color:\"none\"` for connectors, bent wires, arcs, and brackets! Use `preset:\"rect\"` for sharp-cornered dark banners, vertical accent bars, and divider lines. For right-side connectors pointing left into a center diagram, set `left_x` to the LEFT endpoint (at the diagram) and draw `M w 0 L 0 0` so the connector sits BETWEEN the card and diagram without crossing card text!\n\
+            - Repeated micro-shapes (dot/rating matrices, tiled indicators, grid cells): NEVER emit >30 individual repetitive shapes! Use ONE shape with `\"repeat\":{{\"cols\":5,\"rows\":1,\"dx\":20,\"dy\":0,\"filled\":4,\"empty_color\":\"none\",\"empty_border_color\":\"9E978E\"}}` (or optional `\"colors\":[...]`) and pure Rust expands it into crisp editable vectors.\n\
             - Artwork: measure the COMPLETE outer bounds of each illustration/diagram/funnel/spokes/icons from the ruler (leave ~12px margin around ALL outer elements such as funnels, bottom icons, and curved arc text so NOTHING is clipped!). Include small bullet icons as individual `artwork` crops if present.\n",
             prep.page_id,
             prep.canvas.width_px,
@@ -2663,7 +2835,7 @@ fn build_direct_prompt(
             2. Check ALL shapes against the 200px ruler gridlines on Image (1) vs Image (2): exact card widths/heights/edges (cards must NOT cross center dividers or sit >25px off reference positions!), rounded vs square corners, header bars, divider lines, vertical accent bars (e.g. gold left stripe on dark banners), arrows, and connectors (NEVER crossing text!).\n\
             3. Check ALL artwork & icons in BOTH Image (2) and Image (3): NOTHING clipped/chopped at crop edges (e.g. flywheel tops, all 4 funnels, spokes, icons, curved rim text), NO leaked card-border fragments inside artwork crops, NO missing bullet icons, and ZERO readable text left in Image (3).\n\
             4. Fix ALL deterministic QA `hard_issues` and real `warnings` below.\n\
-            - If the slide is visually faithful and has zero `hard_issues`, reply ONLY `{{\"done\":true}}`.\n\
+            - Keep reasoning to at most 3 short bullets; do NOT re-check every coordinate one by one. If the slide is visually faithful and has zero `hard_issues`, immediately reply ONLY `{{\"done\":true}}`.\n\
             - Otherwise reply ONLY ONE compact JSON delta patch fixing ALL remaining issues at once:\n\
               {{\"upsert_texts\":[...],\"remove_texts\":[...],\"upsert_shapes\":[...],\"remove_shapes\":[...],\"upsert_artwork\":[...],\"remove_artwork\":[...]}}\n\
               (Items merge by `id` — include only changed fields on existing IDs, or full fields for new IDs.)\n",
@@ -2952,5 +3124,90 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars).collect();
         out.push_str("...");
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_repeated_shapes_handles_dot_strips_2d_grids_and_colors() {
+        let shapes = vec![
+            json!({
+                "id": "rating",
+                "preset": "ellipse",
+                "box": [100, 200, 12, 12],
+                "color": "2D5A7B",
+                "repeat": {
+                    "cols": 5,
+                    "dx": 18,
+                    "filled": 3,
+                    "empty_border_color": "9E978E",
+                    "empty_border_pt": 1.25
+                }
+            }),
+            json!({
+                "id": "grid",
+                "preset": "rect",
+                "box": [10, 20, 8, 8],
+                "color": "111111",
+                "repeat": {
+                    "rows": 2,
+                    "cols": 2,
+                    "dx": 12,
+                    "dy": 14,
+                    "colors": ["AA0000", "00AA00", "0000AA", "AAAAAA"]
+                }
+            }),
+            json!({
+                "id": "plain",
+                "preset": "rect",
+                "box": [0, 0, 50, 10],
+                "color": "333333"
+            }),
+        ];
+
+        let expanded = expand_repeated_shapes(&shapes);
+        assert_eq!(expanded.len(), 5 + 4 + 1);
+
+        // First 3 dots filled, last 2 hollow with empty_border_color.
+        assert_eq!(expanded[0]["id"], "rating_0");
+        assert_eq!(expanded[0]["box"], json!([100.0, 200.0, 12.0, 12.0]));
+        assert_eq!(expanded[0]["color"], "2D5A7B");
+        assert!(expanded[0].get("repeat").is_none());
+
+        assert_eq!(expanded[2]["id"], "rating_2");
+        assert_eq!(expanded[2]["box"], json!([136.0, 200.0, 12.0, 12.0]));
+        assert_eq!(expanded[2]["color"], "2D5A7B");
+
+        assert_eq!(expanded[3]["id"], "rating_3");
+        assert_eq!(expanded[3]["box"], json!([154.0, 200.0, 12.0, 12.0]));
+        assert_eq!(expanded[3]["color"], "none");
+        assert_eq!(expanded[3]["border_color"], "9E978E");
+        assert_eq!(expanded[3]["border_pt"], 1.25);
+
+        // 2x2 grid with per-item colors.
+        assert_eq!(expanded[5]["id"], "grid_r0_c0");
+        assert_eq!(expanded[5]["color"], "AA0000");
+        assert_eq!(expanded[8]["id"], "grid_r1_c1");
+        assert_eq!(expanded[8]["box"], json!([22.0, 34.0, 8.0, 8.0]));
+        assert_eq!(expanded[8]["color"], "AAAAAA");
+
+        // Plain shape untouched.
+        assert_eq!(expanded[9]["id"], "plain");
+    }
+
+    #[test]
+    fn expand_repeated_shapes_caps_instance_count() {
+        let shapes = vec![json!({
+            "id": "huge",
+            "preset": "ellipse",
+            "box": [0, 0, 4, 4],
+            "color": "111111",
+            "repeat": { "rows": 50, "cols": 50, "dx": 5, "dy": 5 }
+        })];
+        let expanded = expand_repeated_shapes(&shapes);
+        assert_eq!(expanded.len(), MAX_REPEAT_INSTANCES);
     }
 }
