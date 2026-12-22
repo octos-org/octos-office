@@ -57,8 +57,13 @@ pub fn text_shape(doc: &mut Presentation, spec: &Spec, t: &Text) -> Result<Shape
         ..Default::default()
     };
     let color = model::Rgba::from_hex(&s.color).ok_or_else(|| anyhow::anyhow!("invalid color"))?;
+    let latin_font = if crate::restyle::is_cjk_font_name(&s.font) {
+        "Inter".to_string()
+    } else {
+        s.font.clone()
+    };
     let props = RunProps {
-        font: Some(s.font.clone()),
+        font: Some(latin_font),
         font_ea: Some(s.font.clone()),
         font_cs: Some(s.font),
         size: Some(s.size_pt),
@@ -92,9 +97,13 @@ pub fn text_shape(doc: &mut Presentation, spec: &Spec, t: &Text) -> Result<Shape
             if let Some(f) = &r.font
                 && !f.trim().is_empty()
             {
-                rprops.font = Some(f.clone());
-                rprops.font_ea = Some(f.clone());
-                rprops.font_cs = Some(f.clone());
+                if crate::restyle::is_cjk_font_name(f) {
+                    rprops.font = Some("Inter".to_string());
+                    rprops.font_ea = Some(f.clone());
+                    rprops.font_cs = Some(f.clone());
+                } else {
+                    rprops.font = Some(f.clone());
+                }
             }
             let parts: Vec<&str> = r.text.split('\n').collect();
             for (idx, part) in parts.iter().enumerate() {
@@ -643,15 +652,27 @@ pub fn render_to(
     out: &Path,
     w: u32,
 ) -> Result<Value> {
-    render_bound(ctx, doc, ctx.binding(source)?, out, w)
+    render_to_pages(ctx, doc, source, out, w, None)
 }
 
-fn render_bound(
+pub fn render_to_pages(
+    ctx: &Context,
+    doc: &Presentation,
+    source: &Path,
+    out: &Path,
+    w: u32,
+    page_numbers: Option<&[usize]>,
+) -> Result<Value> {
+    render_bound_pages(ctx, doc, ctx.binding(source)?, out, w, page_numbers)
+}
+
+fn render_bound_pages(
     ctx: &Context,
     doc: &Presentation,
     input: Value,
     out: &Path,
     w: u32,
+    page_numbers: Option<&[usize]>,
 ) -> Result<Value> {
     if std::env::var("OCTOS_PPTX_REQUIRE_CLEAN_RENDER").as_deref() == Ok("1") {
         let probe = crate::renderer_probe::check(ctx, &json!({}))?;
@@ -668,8 +689,25 @@ fn render_bound(
             && scale * doc.slide_size.height <= 8192.,
         "invalid render dimensions"
     );
-    let mut pages = Vec::new();
-    for i in 0..doc.slides.len() {
+    let indices: Vec<usize> = match page_numbers {
+        Some(list) if !list.is_empty() => {
+            let mut out_idx = Vec::with_capacity(list.len());
+            for &n in list {
+                ensure!(
+                    n >= 1 && n <= doc.slides.len(),
+                    "page_numbers entry {n} out of range 1..={}",
+                    doc.slides.len()
+                );
+                if !out_idx.contains(&(n - 1)) {
+                    out_idx.push(n - 1);
+                }
+            }
+            out_idx
+        }
+        _ => (0..doc.slides.len()).collect(),
+    };
+    let mut pages = Vec::with_capacity(indices.len());
+    for i in indices {
         let (bytes, width, height) = file::render_png(doc, i, scale, false);
         ensure!(
             !bytes.is_empty(),
@@ -708,6 +746,16 @@ pub fn render(ctx: &Context, r: &Value) -> Result<Value> {
     let src = ctx.path(string(r, "input")?)?;
     let out = ctx.path(string(r, "output")?)?;
     let w = width(r)?;
+    let page_numbers: Option<Vec<usize>> = r
+        .get("page_numbers")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_u64)
+                .map(|n| n as usize)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
     let _lock = lock_render(ctx, &out)?;
     let bytes = ctx.read(&src)?;
     let input = json!({"path":src.strip_prefix(&ctx.root)?.to_string_lossy(),"sha256":crate::fs::digest(&bytes)});
@@ -728,7 +776,7 @@ pub fn render(ctx: &Context, r: &Value) -> Result<Value> {
     }
     let receipt = ctx.path(out.join("render.json"))?;
     if !receipt.exists() {
-        return render_bound(ctx, &doc, input, &out, w);
+        return render_bound_pages(ctx, &doc, input, &out, w, page_numbers.as_deref());
     }
     let result = ctx.json(receipt)?;
     ensure!(

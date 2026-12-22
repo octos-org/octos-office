@@ -2275,7 +2275,7 @@ fn normalize_style(sobj: &Map<String, Value>) -> Value {
     })
 }
 
-fn normalize_shape_preset(raw: &str) -> &'static str {
+pub(crate) fn normalize_shape_preset(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "rect" | "rectangle" | "box" | "bar" => "rect",
         "roundrect" | "round_rect" | "roundedrect" | "rounded_rect" | "card" | "pill" => {
@@ -2308,7 +2308,7 @@ fn normalize_shape_preset(raw: &str) -> &'static str {
     }
 }
 
-fn normalize_font_name(raw: &str) -> String {
+pub(crate) fn normalize_font_name(raw: &str) -> String {
     let t = raw.trim();
     if t.is_empty() {
         return "Noto Sans SC".into();
@@ -2328,7 +2328,7 @@ fn normalize_font_name(raw: &str) -> String {
     }
 }
 
-fn normalize_hex_color(raw: &str) -> String {
+pub(crate) fn normalize_hex_color(raw: &str) -> String {
     let hex: String = raw
         .trim()
         .trim_start_matches('#')

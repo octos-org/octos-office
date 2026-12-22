@@ -102,7 +102,12 @@ pub struct NativeShape {
     /// mapped directly to OOXML `a:custGeom` via DeckCraft.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "radius",
+        alias = "corner_radius",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub corner_radius_pt: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub z: Option<i32>,
