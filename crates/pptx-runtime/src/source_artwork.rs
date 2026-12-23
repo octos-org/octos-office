@@ -152,7 +152,7 @@ fn rasterize_quad_exclusion(
 /// boundary colors from outside the masked regions (4-direction sweep).
 /// Removes 100% of text pixels without punching ugly white holes through
 /// colored artwork (e.g. 3D grey blocks or radial-gradient orbs).
-fn inpaint_excluded_regions(area: &mut image::RgbaImage, excluded: &[bool]) {
+pub(crate) fn inpaint_excluded_regions(area: &mut image::RgbaImage, excluded: &[bool]) {
     let w = area.width() as usize;
     let h = area.height() as usize;
     if w == 0 || h == 0 {
@@ -304,7 +304,7 @@ fn inpaint_excluded_regions(area: &mut image::RgbaImage, excluded: &[bool]) {
 /// Turn uniform exterior background pixels connected to the crop perimeter
 /// transparent so cropped illustrations and bullet icons blend cleanly onto
 /// native vector cards with zero visible rectangular paste seams.
-fn strip_uniform_outer_background(area: &mut image::RgbaImage) {
+pub(crate) fn strip_uniform_outer_background(area: &mut image::RgbaImage) {
     let w = area.width() as usize;
     let h = area.height() as usize;
     if w < 6 || h < 6 {

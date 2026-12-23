@@ -138,6 +138,8 @@ struct RestylePrepareInput {
     effort: Option<String>,
     #[serde(default)]
     temperature: Option<f64>,
+    #[serde(default)]
+    min_score: Option<u8>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -929,7 +931,10 @@ fn restyle_prepare(workspace: &Path, args: &Value) -> Result<Value> {
         effort,
         temperature,
         instructions: req.instructions,
-        min_score: default_min_score(),
+        min_score: req
+            .min_score
+            .map(|s| s.clamp(50, 100))
+            .unwrap_or_else(default_min_score),
     };
     let meta_full = canon_root.join(META_PATH);
     if let Some(parent) = meta_full.parent() {
@@ -962,6 +967,7 @@ fn restyle_next(workspace: &Path, args: &Value) -> Result<Value> {
         &meta.instructions,
         &meta.effort,
         meta.temperature,
+        meta.min_score,
         limit,
         &exclude_items,
     )
@@ -1572,7 +1578,7 @@ mod tests {
         )
         .unwrap();
 
-        // 3. Turn 2: polish -> done=true
+        // 3. Turn 2: independent visual judge approves the restyled slide + records harness_issue
         let n2 = call_driver(json!({
             "op": "next",
             "workflow": "pptx_restyle",
@@ -1580,8 +1586,14 @@ mod tests {
             "workflow_id": wf_id
         }));
         assert_eq!(n2["done"], false);
+        assert_eq!(n2["jobs"][0]["role"], "judge");
+        assert_eq!(n2["jobs"][0]["phase"], "judge");
         let out2 = n2["jobs"][0]["output_path"].as_str().unwrap();
-        std::fs::write(dir.join(out2), r#"{"done":true}"#).unwrap();
+        std::fs::write(
+            dir.join(out2),
+            r#"{"pass":true,"score":96,"defects":[],"harness_issue":"Noto Sans SC Bold slightly lighter than source display face"}"#,
+        )
+        .unwrap();
 
         let n3 = call_driver(json!({
             "op": "next",
@@ -1591,7 +1603,7 @@ mod tests {
         }));
         assert_eq!(n3["done"], true);
 
-        // 4. Finalize -> verify restyled deck, preserved text, and preserved speaker notes!
+        // 4. Finalize -> verify restyled deck, honest approval, harness_issues, text, and notes!
         let fin = call_driver(json!({
             "op": "finalize",
             "workflow": "pptx_restyle",
@@ -1599,6 +1611,9 @@ mod tests {
             "workflow_id": wf_id
         }));
         assert_eq!(fin["status"], "assembled");
+        assert_eq!(fin["approved_slides"], 1);
+        assert_eq!(fin["unapproved_slides"], json!([]));
+        assert_eq!(fin["harness_issues"].as_array().unwrap().len(), 1);
         assert_eq!(fin["preserved_text_boxes"], 1);
         assert_eq!(fin["preserved_notes_slides"], 1);
         assert!(dir.join("out/restyled.pptx").is_file());
