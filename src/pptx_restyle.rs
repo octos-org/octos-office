@@ -18,18 +18,32 @@ use serde_json::{Map, Value, json};
 use crate::{pptx_bridge, pptx_direct};
 
 const PREVIEW_WIDTH: u32 = 1376;
-const MAX_TURNS: u32 = 3;
-const MAX_ATTEMPTS: u32 = 5;
+const MAX_BUILD_ROUNDS: u32 = 4;
+const MAX_ATTEMPTS: u32 = 10;
 const MAX_ERROR_CHARS: usize = 2000;
 const MAX_NEXT_JOBS_BYTES: usize = 180_000;
 
 const RESTYLE_SYSTEM_PROMPT: &str = "\
-You are an editorial presentation designer & engineer restyling an existing PowerPoint deck directly on the pure-Rust DeckCraft + VectorCraft engine.\n\
-Keep internal reasoning brief and decisive (under 150 words — round coordinates to the nearest 2pt, NEVER re-verify every coordinate one by one; on polish turns spend at most 3 short bullets and immediately reply {\"done\":true} if clean) and output ONLY one valid JSON object with no markdown fences.\n\
+You are an editorial presentation designer & engineer restyling an existing PowerPoint deck directly on the pure-Rust DeckCraft engine.\n\
+Pacing: keep internal planning concise and round coordinates to the nearest 2pt so the complete JSON finishes well inside the token budget. Output ONLY one valid JSON object with no markdown fences.\n\
 Typography rule: ALWAYS pair crisp geometric `latin_font: \"Inter\"` (for English words, acronyms, KPI numbers, symbols) with `font: \"Noto Sans SC\"` (for Chinese characters) — never render Latin/numbers in a CJK font.\n\
-Visual craft rule: favor editorial restraint, generous whitespace, and hairline (`0.75pt`) dividers over heavy bordered white cards. When a replacement `background` plate is supplied, NEVER paint opaque cards or `canvas_color` over its paper grain or line-art illustrations — align transparent text and native vector data marks cleanly around the plate. When NO background plate is supplied, preserve intricate hardware/engineering line-art from the source slide via `artwork` (`image` + `crop_pt` + optional `vectorize: true`) instead of approximating detailed illustrations with crude empty rectangles.\n\
+Visual craft rule: favor editorial restraint, generous whitespace, and hairline (`0.75pt`) dividers over heavy bordered white cards. When a replacement `background` plate is supplied, NEVER paint opaque cards or `canvas_color` over its paper grain or line-art illustrations — align transparent text and native vector data marks cleanly around the plate. When NO background plate is supplied, preserve intricate hardware/engineering line-art from the source slide via transparent `artwork` crops (`image` + `crop_pt`, default `\"vectorize\":false` with automatic edge-background transparency and text erasure — NEVER use `vectorize:true` on thin 1px engineering line-art; reserve `vectorize:true` only for bold solid-filled flat logos).\n\
 Token-budget rule: NEVER emit >30 repetitive micro-shapes (dot/rating matrices, tiled cells) individually — use ONE shape with `repeat` (`{\"cols\":5,\"dx\":12,\"filled\":4,\"empty_color\":\"none\",\"empty_border_color\":\"9E978E\"}`).\n\
-Every non-empty source text shape (`shape_index`) MUST be preserved verbatim. Speaker notes are preserved automatically.";
+Every non-empty source text shape (`shape_index`) MUST be preserved verbatim. Speaker notes are preserved automatically.\n\
+Completion criteria: your finished slide is verified by an independent visual judge (and pixel diff when a target reference is supplied). If a renderer, font, QA false-positive, or schema limitation in the harness itself prevents matching the design, include an optional `\"harness_issue\": \"...\"` string explaining what blocked you.";
+
+const RESTYLE_JUDGE_SYSTEM_PROMPT: &str = "\
+You are an independent visual auditor verifying a restyled editable PowerPoint slide built on pure-Rust DeckCraft.\n\
+Compare the rendered restyled PPTX slide (and red pixel-diff overlay when a target reference is supplied) and the text-stripped anti-cheat render against the target/source reference.\n\
+Pacing: keep internal reasoning brief and decisive — focus on material visual and data discrepancies rather than 1-2pt font kerning differences. Output ONLY one compact JSON object with no markdown fences.\n\
+Completion criteria:\n\
+1. Data & chart fidelity: every bar, progress ratio, diverging/comparison bar, dot strip, curve, arrow, and divider accurately reflects the actual values and proportions (e.g. a smaller dollar value must NEVER have a longer bar than a larger value!).\n\
+2. Typography & layout: clean editorial hierarchy (`Inter` + `Noto Sans SC`), alignment, margins, legibility, and zero clipped or overflowing text. Do not fail an otherwise accurate slide solely because bundled Noto Sans SC Bold renders slightly lighter than an ultra-black display font — record engine/font/QA limitations in optional `harness_issue` instead.\n\
+3. Clean separation: zero text-on-text overlap, zero text colliding with pre-drawn background art or icons, and no bar, connector, or card border cutting across text.\n\
+4. Artwork & editability: icons/illustrations are unclipped with clean transparent edges and zero duplicate ghost text, and the text-stripped anti-cheat render shows zero residual text.\n\
+Output schema:\n\
+{\"pass\":true,\"score\":95,\"defects\":[],\"harness_issue\":\"\"}\n\
+Set `pass: true` when score meets the threshold and no material visual discrepancy remains. Omit `harness_issue` (or leave it empty) unless a harness, font, renderer, or QA limitation itself caused a discrepancy. When `pass: false`, list concrete `[x,y,w,h]` pt defects so the author can fix every issue in one repair pass.";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RestylePageInput {
@@ -49,6 +63,8 @@ pub struct RestylePagePrep {
     #[serde(default)]
     pub source_png: String,
     #[serde(default)]
+    pub ref_path: String,
+    #[serde(default)]
     pub has_external_reference: bool,
     pub ref_ruler: String,
     #[serde(default)]
@@ -59,11 +75,25 @@ pub struct RestylePagePrep {
     pub source_texts: Vec<Value>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestyleStage {
+    #[default]
+    Build,
+    Judge,
+    Repair,
+    Done,
+}
+
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct RestylePageState {
     pub turn: u32,
     pub attempts: u32,
     pub done: bool,
+    #[serde(default)]
+    pub stage: RestyleStage,
+    #[serde(default)]
+    pub approved: bool,
     #[serde(default)]
     pub last_error: Option<String>,
     #[serde(default)]
@@ -73,9 +103,17 @@ pub struct RestylePageState {
     #[serde(default)]
     pub last_render_jpg: Option<String>,
     #[serde(default)]
+    pub last_diff_jpg: Option<String>,
+    #[serde(default)]
     pub last_blank_jpg: Option<String>,
     #[serde(default)]
+    pub last_visual_diff: Option<Value>,
+    #[serde(default)]
     pub last_qa: Option<Value>,
+    #[serde(default)]
+    pub last_judge: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harness_issues: Vec<Value>,
     #[serde(default)]
     pub consumed_outputs: Vec<String>,
 }
@@ -230,6 +268,7 @@ pub fn prepare_restyle(
             source_pptx: source_pptx.to_string(),
             slide_size_pt: [sw, sh],
             source_png: source_art_png_rel,
+            ref_path: ref_img_rel,
             has_external_reference: t.reference.is_some(),
             ref_ruler: ref_ruler_rel,
             background: t.background.clone(),
@@ -262,6 +301,7 @@ pub fn step_restyle(
     shared_brief: &str,
     effort: &str,
     temperature: f64,
+    min_score: u8,
     limit: Option<usize>,
     exclude_items: &HashSet<String>,
 ) -> Result<Value> {
@@ -289,6 +329,7 @@ pub fn step_restyle(
                             &pid,
                             state,
                             reply_rel,
+                            min_score,
                         )
                     })
                 })
@@ -321,12 +362,22 @@ pub fn step_restyle(
             .and_then(|q| q["hard_issues"].as_array())
             .map(Vec::len)
             .unwrap_or(0);
+        let judge_score = state.last_judge.as_ref().and_then(|j| j["score"].as_u64());
+        let mismatch_pct = state
+            .last_visual_diff
+            .as_ref()
+            .and_then(|d| d["mismatch_pct"].as_f64());
         summaries.push(json!({
             "id": pid,
             "done": state.done,
+            "approved": state.approved,
+            "stage": state.stage,
             "turn": state.turn,
             "attempts": state.attempts,
             "hard_issues": hard_issues,
+            "judge_score": judge_score,
+            "mismatch_pct": mismatch_pct,
+            "harness_issues": state.harness_issues,
             "last_error": state.last_error
         }));
         if state.done {
@@ -342,31 +393,59 @@ pub fn step_restyle(
             continue;
         }
         let prep = load_prep(workspace, short_id, pid)?;
-        let phase = match state.turn {
-            0 => "build",
-            1 => "polish",
-            _ => "final_polish",
+        let output_path = expected_reply_path(short_id, pid, state.attempts);
+        let job = match state.stage {
+            RestyleStage::Judge => {
+                let (attachments, prompt) =
+                    build_restyle_judge_prompt(&prep, &state, shared_brief, min_score);
+                json!({
+                    "item": pid,
+                    "phase": "judge",
+                    "role": "judge",
+                    "identity": format!("session:restyle-{short_id}-{pid}-judge"),
+                    "serial_group": Value::Null,
+                    "system_instructions": RESTYLE_JUDGE_SYSTEM_PROMPT,
+                    "attachments": attachments,
+                    "prompt": prompt,
+                    "allowed_tools": [],
+                    "max_model_calls": 1,
+                    "fresh_session": true,
+                    "effort": pptx_direct::judge_effort_for(effort),
+                    "temperature": temperature,
+                    "max_output_tokens": 8192u32,
+                    "output_path": output_path,
+                    "state_key": format!("restyle:{pid}:judge:a{}", state.attempts)
+                })
+            }
+            RestyleStage::Build | RestyleStage::Repair => {
+                let phase = if state.stage == RestyleStage::Build {
+                    "build"
+                } else {
+                    "repair"
+                };
+                let (attachments, prompt) =
+                    build_restyle_prompt(workspace, &prep, &state, phase, shared_brief, min_score);
+                json!({
+                    "item": pid,
+                    "phase": phase,
+                    "role": "author",
+                    "identity": format!("session:restyle-{short_id}-{pid}-author"),
+                    "serial_group": Value::Null,
+                    "system_instructions": RESTYLE_SYSTEM_PROMPT,
+                    "attachments": attachments,
+                    "prompt": prompt,
+                    "allowed_tools": [],
+                    "max_model_calls": 1,
+                    "fresh_session": true,
+                    "effort": pptx_direct::escalate_repair_effort(effort, state.turn),
+                    "temperature": temperature,
+                    "max_output_tokens": 16384u32,
+                    "output_path": output_path,
+                    "state_key": format!("restyle:{pid}:{phase}:a{}", state.attempts)
+                })
+            }
+            RestyleStage::Done => continue,
         };
-        let (attachments, prompt) =
-            build_restyle_prompt(workspace, &prep, &state, phase, shared_brief);
-        let job = json!({
-            "item": pid,
-            "phase": phase,
-            "role": "author",
-            "identity": format!("session:restyle-{short_id}-{pid}"),
-            "serial_group": Value::Null,
-            "system_instructions": RESTYLE_SYSTEM_PROMPT,
-            "attachments": attachments,
-            "prompt": prompt,
-            "allowed_tools": [],
-            "max_model_calls": 1,
-            "fresh_session": true,
-            "effort": effort,
-            "temperature": temperature,
-            "max_output_tokens": 16384u32,
-            "output_path": expected_reply_path(short_id, pid, state.attempts),
-            "state_key": format!("restyle:{pid}:{phase}:a{}", state.attempts)
-        });
         let est_bytes = serde_json::to_string(&job).map_or(0, |s| s.len());
         if !jobs.is_empty() && jobs_bytes + est_bytes > MAX_NEXT_JOBS_BYTES {
             has_more = true;
@@ -383,6 +462,7 @@ pub fn step_restyle(
         "jobs": jobs,
         "summary": {
             "workflow": "pptx_restyle",
+            "min_score": min_score,
             "pages": summaries
         }
     }))
@@ -516,7 +596,17 @@ fn merge_restyle_author(prev: Value, patch: Value) -> Value {
                     let Some(iobj) = item.as_object() else {
                         continue;
                     };
-                    if let Some(id) = iobj.get("id").and_then(Value::as_str)
+                    let id = iobj.get("id").and_then(Value::as_str);
+                    let wants_remove = iobj.get("remove").and_then(Value::as_bool) == Some(true)
+                        || iobj.get("delete").and_then(Value::as_bool) == Some(true)
+                        || iobj.get("deleted").and_then(Value::as_bool) == Some(true);
+                    if wants_remove {
+                        if let Some(id) = id {
+                            cur.retain(|v| v.get("id").and_then(Value::as_str) != Some(id));
+                        }
+                        continue;
+                    }
+                    if let Some(id) = id
                         && let Some(ex) = cur
                             .iter_mut()
                             .find(|v| v.get("id").and_then(Value::as_str) == Some(id))
@@ -547,12 +637,17 @@ fn process_restyle_reply(
     page_id: &str,
     mut state: RestylePageState,
     reply_rel: String,
+    min_score: u8,
 ) -> Result<()> {
     let raw = fs::read_to_string(workspace.join(&reply_rel))
         .wrap_err_with(|| format!("read `{reply_rel}`"))?;
     let attempt = state.attempts;
     state.attempts += 1;
     state.consumed_outputs.push(reply_rel);
+
+    if state.stage == RestyleStage::Judge {
+        return process_restyle_judge_reply(workspace, short_id, page_id, state, &raw, min_score);
+    }
 
     let prep = load_prep(workspace, short_id, page_id)?;
     let parsed = match pptx_direct::extract_json_object(&raw) {
@@ -561,39 +656,24 @@ fn process_restyle_reply(
             state.last_error = Some(truncate_str(&format!("{err:#}"), MAX_ERROR_CHARS));
             if state.attempts >= MAX_ATTEMPTS && state.last_slide_spec_path.is_some() {
                 state.done = true;
+                state.stage = RestyleStage::Done;
             }
             return save_state(workspace, short_id, page_id, &state);
         }
     };
 
-    let explicit_done = parsed.get("done").and_then(Value::as_bool) == Some(true);
-    let has_patch = [
-        "texts",
-        "upsert_texts",
-        "shapes",
-        "upsert_shapes",
-        "remove_shapes",
-        "artwork",
-        "upsert_artwork",
-        "remove_artwork",
-        "canvas_color",
-        "background",
-    ]
-    .iter()
-    .any(|k| parsed.get(*k).is_some());
-
-    if explicit_done && !has_patch && state.last_slide_spec_path.is_some() {
-        let hard = state
-            .last_qa
-            .as_ref()
-            .and_then(|q| q["hard_issues"].as_array())
-            .map(Vec::len)
-            .unwrap_or(0);
-        if hard == 0 || state.turn + 1 >= MAX_TURNS {
-            state.done = true;
-            state.last_error = None;
-            return save_state(workspace, short_id, page_id, &state);
-        }
+    let author_phase = if state.stage == RestyleStage::Build {
+        "build"
+    } else {
+        "repair"
+    };
+    for issue in pptx_direct::extract_harness_issues(&parsed) {
+        state.harness_issues.push(json!({
+            "attempt": attempt,
+            "role": "author",
+            "phase": author_phase,
+            "issue": issue
+        }));
     }
 
     let prev = state
@@ -649,6 +729,7 @@ fn process_restyle_reply(
             state.last_error = Some(truncate_str(&v.to_string(), MAX_ERROR_CHARS));
             if state.attempts >= MAX_ATTEMPTS && state.last_slide_spec_path.is_some() {
                 state.done = true;
+                state.stage = RestyleStage::Done;
             }
             return save_state(workspace, short_id, page_id, &state);
         }
@@ -656,26 +737,58 @@ fn process_restyle_reply(
             state.last_error = Some(truncate_str(&format!("{err:#}"), MAX_ERROR_CHARS));
             if state.attempts >= MAX_ATTEMPTS && state.last_slide_spec_path.is_some() {
                 state.done = true;
+                state.stage = RestyleStage::Done;
             }
             return save_state(workspace, short_id, page_id, &state);
         }
     };
-    let _ = built;
+    let truncated_vec_paths = built["vectorize_truncated_paths"].as_u64().unwrap_or(0);
 
     let slide_png = workspace.join(format!(
         "{render_dir_rel}/slide-{:03}.png",
         prep.slide_index
     ));
     let render_jpg_rel = format!("{dir_rel}/render-a{attempt}.jpg");
+    let diff_jpg_rel = format!("{dir_rel}/diff-a{attempt}.jpg");
+    let mut diff_opt = None;
+    let mut visual_diff_val = None;
+    let sw_u = prep.slide_size_pt[0].round().max(1.0) as u32;
+    let sh_u = prep.slide_size_pt[1].round().max(1.0) as u32;
     if slide_png.is_file() {
-        let img = image::open(&slide_png)?;
+        let render_rgb = image::open(&slide_png)?.to_rgb8();
         pptx_direct::save_ruler_overlay_jpeg(
-            &img.to_rgb8(),
+            &render_rgb,
             &workspace.join(&render_jpg_rel),
             PREVIEW_WIDTH,
-            prep.slide_size_pt[0].round().max(1.0) as u32,
-            prep.slide_size_pt[1].round().max(1.0) as u32,
+            sw_u,
+            sh_u,
         )?;
+        if prep.has_external_reference
+            && !prep.ref_path.is_empty()
+            && let Ok(ref_img) = image::open(workspace.join(&prep.ref_path))
+        {
+            let bg_rgb = slide_spec
+                .get("canvas_color")
+                .and_then(Value::as_str)
+                .and_then(pptx_direct::parse_hex_rgb)
+                .unwrap_or([242, 240, 237]);
+            let (diff_rgb, diff_json) = pptx_direct::compute_visual_diff(
+                &ref_img.to_rgb8(),
+                &render_rgb,
+                sw_u,
+                sh_u,
+                bg_rgb,
+            );
+            pptx_direct::save_ruler_overlay_jpeg(
+                &diff_rgb,
+                &workspace.join(&diff_jpg_rel),
+                PREVIEW_WIDTH,
+                sw_u,
+                sh_u,
+            )?;
+            diff_opt = Some(diff_jpg_rel);
+            visual_diff_val = Some(diff_json);
+        }
     }
 
     let blank_render_dir = format!("{dir_rel}/blank-render-a{attempt}");
@@ -703,22 +816,132 @@ fn process_restyle_reply(
         None
     };
 
-    let qa = run_restyle_qa(workspace, &prep, &slide_spec);
+    let mut qa = run_restyle_qa(workspace, &prep, &slide_spec);
+    if truncated_vec_paths > 0
+        && let Some(warnings) = qa.get_mut("warnings").and_then(Value::as_array_mut)
+    {
+        warnings.push(json!({
+            "code": "VECTORIZE_TRUNCATED",
+            "truncated_paths": truncated_vec_paths,
+            "detail": "vtracer truncated fine paths; set `vectorize: false` for technical line-art so transparent PNG keeps every line razor-sharp."
+        }));
+    }
+
     state.turn += 1;
     state.last_error = None;
     state.last_author_path = Some(author_rel);
     state.last_slide_spec_path = Some(slide_spec_rel);
     state.last_render_jpg = Some(render_jpg_rel);
+    state.last_diff_jpg = diff_opt;
     state.last_blank_jpg = blank_opt;
-    state.last_qa = Some(qa.clone());
+    state.last_visual_diff = visual_diff_val;
+    state.last_qa = Some(qa);
 
-    let hard_issues = qa["hard_issues"].as_array().map(Vec::len).unwrap_or(0);
-    if (explicit_done && hard_issues == 0)
-        || (state.turn >= 2 && hard_issues == 0)
-        || state.turn >= MAX_TURNS
-        || state.attempts >= MAX_ATTEMPTS
-    {
+    // Every completed restyle build goes to the independent visual judge (never self-approved).
+    if state.attempts >= MAX_ATTEMPTS {
         state.done = true;
+        state.approved = false;
+        state.stage = RestyleStage::Done;
+    } else {
+        state.stage = RestyleStage::Judge;
+    }
+
+    save_state(workspace, short_id, page_id, &state)
+}
+
+fn process_restyle_judge_reply(
+    workspace: &Path,
+    short_id: &str,
+    page_id: &str,
+    mut state: RestylePageState,
+    raw: &str,
+    min_score: u8,
+) -> Result<()> {
+    let parsed = match pptx_direct::extract_json_object(raw) {
+        Ok(v) => v,
+        Err(err) => {
+            state.last_error = Some(truncate_str(
+                &format!("judge JSON parse error: {err:#}"),
+                MAX_ERROR_CHARS,
+            ));
+            if state.attempts >= MAX_ATTEMPTS {
+                state.done = true;
+                state.approved = false;
+                state.stage = RestyleStage::Done;
+            }
+            return save_state(workspace, short_id, page_id, &state);
+        }
+    };
+
+    let raw_pass = parsed
+        .get("pass")
+        .or_else(|| parsed.get("accepted"))
+        .and_then(Value::as_bool);
+    let raw_score = parsed
+        .get("score")
+        .and_then(Value::as_u64)
+        .map(|s| s.min(100) as u8);
+    if raw_pass.is_none() && raw_score.is_none() {
+        state.last_error = Some("judge reply missing `pass` and `score` fields".into());
+        if state.attempts >= MAX_ATTEMPTS {
+            state.done = true;
+            state.approved = false;
+            state.stage = RestyleStage::Done;
+        }
+        return save_state(workspace, short_id, page_id, &state);
+    }
+
+    let score = raw_score.unwrap_or(if raw_pass == Some(true) { min_score } else { 0 });
+    let pass = raw_pass.unwrap_or(score >= min_score);
+    let defects: Vec<String> = parsed
+        .get("defects")
+        .or_else(|| parsed.get("issues"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| match v {
+                    Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                    Value::Object(_) => Some(v.to_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let attempt = state.attempts.saturating_sub(1);
+    for issue in pptx_direct::extract_harness_issues(&parsed) {
+        state.harness_issues.push(json!({
+            "attempt": attempt,
+            "role": "judge",
+            "phase": "judge",
+            "issue": issue
+        }));
+    }
+
+    let qa_hard = state
+        .last_qa
+        .as_ref()
+        .and_then(|q| q["hard_issues"].as_array())
+        .map(Vec::len)
+        .unwrap_or(0);
+
+    state.last_error = None;
+    state.last_judge = Some(json!({
+        "pass": pass,
+        "score": score,
+        "defects": defects
+    }));
+
+    if pass && score >= min_score && qa_hard == 0 {
+        state.approved = true;
+        state.done = true;
+        state.stage = RestyleStage::Done;
+    } else if state.turn >= MAX_BUILD_ROUNDS || state.attempts >= MAX_ATTEMPTS {
+        state.approved = false;
+        state.done = true;
+        state.stage = RestyleStage::Done;
+    } else {
+        state.stage = RestyleStage::Repair;
     }
 
     save_state(workspace, short_id, page_id, &state)
@@ -760,142 +983,16 @@ fn normalize_slide_spec(workspace: &Path, prep: &RestylePagePrep, author: &Value
         out.insert("preserve_source_background".into(), json!(true));
     }
 
-    // Sanitize native shapes against `NativeShape`'s strict schema (with pure-Rust `repeat`
-    // expansion) so stray model keys or out-of-range boxes never abort a build.
+    // Sanitize native shapes via the shared `pptx_direct` normalizer (lines, negative dims,
+    // `fill:"none"` priority, `path` strings/arrays/objects, `repeat` expansion, `radius` alias).
     let mut used_shape_ids = BTreeSet::new();
-    let mut clean_shapes = Vec::new();
-    if let Some(shapes) = author.get("shapes").and_then(Value::as_array) {
-        let expanded = pptx_direct::expand_repeated_shapes(shapes);
-        for (idx, sval) in expanded.iter().enumerate() {
-            let Some(sobj) = sval.as_object() else {
-                continue;
-            };
-            let Some(raw_box) = sobj
-                .get("box")
-                .and_then(Value::as_array)
-                .filter(|a| a.len() == 4)
-            else {
-                continue;
-            };
-            let (Some(mut x), Some(mut y), Some(mut w), Some(mut h)) = (
-                raw_box[0].as_f64(),
-                raw_box[1].as_f64(),
-                raw_box[2].as_f64(),
-                raw_box[3].as_f64(),
-            ) else {
-                continue;
-            };
-            if ![x, y, w, h].iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 {
-                continue;
-            }
-            x = x.clamp(0.0, (sw - 1.0).max(0.0));
-            y = y.clamp(0.0, (sh - 1.0).max(0.0));
-            w = w.min(sw - x).max(1.0);
-            h = h.min(sh - y).max(1.0);
-
-            let base_id = sobj
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("sh{:02}", idx + 1));
-            let mut id = base_id.clone();
-            let mut sfx = 2u32;
-            while !used_shape_ids.insert(id.clone()) {
-                id = format!("{base_id}-{sfx}");
-                sfx += 1;
-            }
-
-            let raw_color = sobj
-                .get("color")
-                .or_else(|| sobj.get("fill"))
-                .and_then(Value::as_str)
-                .unwrap_or("none");
-            let color = if matches!(
-                raw_color.trim().to_ascii_lowercase().as_str(),
-                "" | "none" | "transparent"
-            ) {
-                "none".to_string()
-            } else {
-                pptx_direct::normalize_hex_color(raw_color)
-            };
-            let preset = sobj
-                .get("preset")
-                .and_then(Value::as_str)
-                .map(pptx_direct::normalize_shape_preset)
-                .unwrap_or("roundRect");
-
-            let mut item = Map::new();
-            item.insert("id".into(), json!(id));
-            item.insert("preset".into(), json!(preset));
-            item.insert("box".into(), json!([x, y, w, h]));
-            item.insert("color".into(), json!(color));
-            if let Some(bc) = sobj
-                .get("border_color")
-                .or_else(|| sobj.get("stroke"))
-                .and_then(Value::as_str)
-                .filter(|s| {
-                    let l = s.trim().to_ascii_lowercase();
-                    !l.is_empty() && l != "none" && l != "transparent"
-                })
-            {
-                item.insert(
-                    "border_color".into(),
-                    json!(pptx_direct::normalize_hex_color(bc)),
-                );
-                let bpt = sobj
-                    .get("border_pt")
-                    .or_else(|| sobj.get("stroke_pt"))
-                    .and_then(Value::as_f64)
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(1.0)
-                    .clamp(0.25, 24.0);
-                item.insert("border_pt".into(), json!(bpt));
-            }
-            if let Some(d) = sobj.get("dash").and_then(Value::as_str).filter(|d| {
-                matches!(
-                    *d,
-                    "solid" | "dash" | "dot" | "dashDot" | "sysDash" | "sysDot" | "lgDash"
-                )
-            }) {
-                item.insert("dash".into(), json!(d));
-            }
-            for ek in ["head_end", "tail_end"] {
-                if let Some(ev) = sobj.get(ek).and_then(Value::as_str).filter(|e| {
-                    matches!(
-                        *e,
-                        "none" | "triangle" | "stealth" | "diamond" | "oval" | "arrow"
-                    )
-                }) {
-                    item.insert(ek.into(), json!(ev));
-                }
-            }
-            if let Some(p) = pptx_direct::shape_path_from_obj(sobj, x, y, w, h) {
-                item.insert("path".into(), json!(p));
-            }
-            if let Some(cr) = sobj
-                .get("corner_radius_pt")
-                .or_else(|| sobj.get("radius"))
-                .or_else(|| sobj.get("corner_radius"))
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite() && (0.0..=200.0).contains(v))
-            {
-                item.insert("corner_radius_pt".into(), json!(cr));
-            }
-            if let Some(z) = sobj.get("z").and_then(Value::as_i64) {
-                item.insert("z".into(), json!(z.clamp(-1000, 1000)));
-            }
-            if let Some(rot) = sobj
-                .get("rotation")
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite() && v.abs() < 360.0 && *v != 0.0)
-            {
-                item.insert("rotation".into(), json!(rot));
-            }
-            clean_shapes.push(Value::Object(item));
-        }
-    }
+    let clean_shapes = author
+        .get("shapes")
+        .and_then(Value::as_array)
+        .map(|shapes| {
+            pptx_direct::normalize_native_shapes(shapes, sw, sh, false, 1.0, &mut used_shape_ids)
+        })
+        .unwrap_or_default();
     out.insert("shapes".into(), Value::Array(clean_shapes));
 
     // Sanitize artwork entries against `RestyleArtwork`'s strict schema, snapping `crop_pt`
@@ -1006,6 +1103,40 @@ fn normalize_slide_spec(workspace: &Path, prep: &RestylePagePrep, author: &Value
                         bh = snapped[3];
                     }
                     item.insert("crop_pt".into(), json!(snapped));
+                    // Automatically exclude any overlapping source text boxes inside the crop so
+                    // residual glyphs in grouped/rasterized source art never cause duplicate ghost text.
+                    let mut exclude_pt: Vec<[f64; 4]> = Vec::new();
+                    if image == prep.source_png {
+                        for &tb in &src_text_boxes {
+                            let ix = (tb[0] + tb[2]).min(snapped[0] + snapped[2])
+                                - tb[0].max(snapped[0]);
+                            let iy = (tb[1] + tb[3]).min(snapped[1] + snapped[3])
+                                - tb[1].max(snapped[1]);
+                            if ix > 1.0 && iy > 1.0 {
+                                exclude_pt.push(tb);
+                            }
+                        }
+                    }
+                    if let Some(extra_ex) = aobj.get("exclude_pt").and_then(Value::as_array) {
+                        for ev in extra_ex {
+                            if let Some(ea) = ev.as_array().filter(|a| a.len() == 4)
+                                && let (Some(ex), Some(ey), Some(ew), Some(eh)) = (
+                                    ea[0].as_f64(),
+                                    ea[1].as_f64(),
+                                    ea[2].as_f64(),
+                                    ea[3].as_f64(),
+                                )
+                                && [ex, ey, ew, eh].iter().all(|v| v.is_finite())
+                                && ew > 0.0
+                                && eh > 0.0
+                            {
+                                exclude_pt.push([ex, ey, ew, eh]);
+                            }
+                        }
+                    }
+                    if !exclude_pt.is_empty() {
+                        item.insert("exclude_pt".into(), json!(exclude_pt));
+                    }
                 }
             }
             item.insert("box".into(), json!([bx, by, bw, bh]));
@@ -1018,6 +1149,9 @@ fn normalize_slide_spec(workspace: &Path, prep: &RestylePagePrep, author: &Value
             }
             if let Some(z) = aobj.get("z").and_then(Value::as_i64) {
                 item.insert("z".into(), json!(z.clamp(-1000, 1000)));
+            }
+            if let Some(tb) = aobj.get("transparent_bg").and_then(Value::as_bool) {
+                item.insert("transparent_bg".into(), json!(tb));
             }
             if let Some(vec_val) = aobj.get("vectorize")
                 && !vec_val.is_null()
@@ -1081,8 +1215,35 @@ fn normalize_slide_spec(workspace: &Path, prep: &RestylePagePrep, author: &Value
             {
                 item.insert("size_pt".into(), json!(sz.clamp(5.0, 200.0)));
             }
+            if let Some(ps) = tobj.get("para_sizes_pt").and_then(Value::as_array) {
+                let sizes: Vec<f64> = ps
+                    .iter()
+                    .filter_map(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| v.clamp(5.0, 200.0))
+                    .collect();
+                if !sizes.is_empty() {
+                    item.insert("para_sizes_pt".into(), json!(sizes));
+                }
+            }
             if let Some(c) = tobj.get("color").and_then(Value::as_str) {
                 item.insert("color".into(), json!(pptx_direct::normalize_hex_color(c)));
+            }
+            if let Some(pc) = tobj.get("para_colors").and_then(Value::as_array) {
+                let cols: Vec<String> = pc
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(pptx_direct::normalize_hex_color)
+                    .collect();
+                if !cols.is_empty() {
+                    item.insert("para_colors".into(), json!(cols));
+                }
+            }
+            if let Some(pb) = tobj.get("para_bolds").and_then(Value::as_array) {
+                let bolds: Vec<bool> = pb.iter().filter_map(Value::as_bool).collect();
+                if !bolds.is_empty() {
+                    item.insert("para_bolds".into(), json!(bolds));
+                }
             }
             if let Some(ec) = tobj.get("emphasis_color").and_then(Value::as_str) {
                 item.insert(
@@ -1211,18 +1372,41 @@ fn run_restyle_qa(workspace: &Path, prep: &RestylePagePrep, slide_spec: &Value) 
             }
         }
     }
-    // Check card/frame/banner borders slicing across text boxes (both horizontal and vertical).
+    // Check connectors/paths (glyph-core segment clip with opaque pill z-shield),
+    // horizontal bars/swatches overlapping text, and card/frame borders slicing across text.
     if let Some(shapes) = slide_spec["shapes"].as_array() {
-        for sh in shapes {
+        let slide_area = (sw * sh).max(1.0);
+        let opaque_shields: Vec<(usize, i64, [f64; 4])> = shapes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, sh)| {
+                let filled = sh["color"]
+                    .as_str()
+                    .is_some_and(|c| !c.eq_ignore_ascii_case("none"));
+                let is_pill_or_card = matches!(
+                    sh["preset"].as_str(),
+                    Some("rect" | "roundRect" | "ellipse")
+                ) && sh.get("path").is_none();
+                if !filled || !is_pill_or_card {
+                    return None;
+                }
+                let a = sh["box"].as_array().filter(|a| a.len() == 4)?;
+                let b = [
+                    a[0].as_f64().unwrap_or(0.0),
+                    a[1].as_f64().unwrap_or(0.0),
+                    a[2].as_f64().unwrap_or(0.0),
+                    a[3].as_f64().unwrap_or(0.0),
+                ];
+                if b[2] * b[3] >= slide_area * 0.25 {
+                    return None;
+                }
+                Some((idx, sh["z"].as_i64().unwrap_or(-10), b))
+            })
+            .collect();
+
+        for (s_idx, sh) in shapes.iter().enumerate() {
             let sid = sh["id"].as_str().unwrap_or("shape");
             let preset = sh["preset"].as_str().unwrap_or("rect");
-            if matches!(
-                preset,
-                "line" | "straightConnector1" | "bentConnector3" | "curvedConnector3"
-            ) || sh.get("path").is_some()
-            {
-                continue;
-            }
             let Some(sa) = sh["box"].as_array().filter(|a| a.len() == 4) else {
                 continue;
             };
@@ -1232,6 +1416,100 @@ fn run_restyle_qa(workspace: &Path, prep: &RestylePagePrep, slide_spec: &Value) 
                 sa[2].as_f64().unwrap_or(0.0),
                 sa[3].as_f64().unwrap_or(0.0),
             ];
+            let path_str = sh.get("path").and_then(Value::as_str);
+            let is_filled = sh["color"]
+                .as_str()
+                .is_some_and(|c| !c.eq_ignore_ascii_case("none"));
+            let is_connector = (path_str.is_some()
+                && (!is_filled || sh.get("border_color").is_some()))
+                || matches!(
+                    preset,
+                    "line" | "straightConnector1" | "bentConnector3" | "curvedConnector3"
+                );
+            if is_connector {
+                let conn_z = sh["z"].as_i64().unwrap_or(-10);
+                let rot = sh["rotation"].as_f64().unwrap_or(0.0);
+                let path_segs = path_str
+                    .map(|p| pptx_direct::path_to_canvas_segments(p, sb, rot))
+                    .filter(|segs| !segs.is_empty());
+                for &(tid, tb) in &boxes {
+                    let shielded = opaque_shields.iter().any(|&(sh_idx, sh_z, sh_b)| {
+                        if sh_idx == s_idx || (sh_z, sh_idx) <= (conn_z, s_idx) {
+                            return false;
+                        }
+                        let ix = (sh_b[0] + sh_b[2]).min(tb[0] + tb[2]) - sh_b[0].max(tb[0]);
+                        let iy = (sh_b[1] + sh_b[3]).min(tb[1] + tb[3]) - sh_b[1].max(tb[1]);
+                        ix > 0.0 && iy > 0.0 && (ix * iy) / (tb[2] * tb[3]).max(1.0) >= 0.85
+                    });
+                    if shielded {
+                        continue;
+                    }
+                    let hits = if let Some(segs) = &path_segs {
+                        let inset_x = 3.0f64.min(tb[2] * 0.15);
+                        let inset_y = 4.5f64.min(tb[3] * 0.26);
+                        let inner = [
+                            tb[0] + inset_x,
+                            tb[1] + inset_y,
+                            (tb[2] - 2.0 * inset_x).max(1.0),
+                            (tb[3] - 2.0 * inset_y).max(1.0),
+                        ];
+                        let inside_len: f64 = segs
+                            .iter()
+                            .map(|&(p0, p1)| pptx_direct::segment_rect_clipped_len(p0, p1, inner))
+                            .sum();
+                        inside_len > 10.0
+                    } else {
+                        let ix = (sb[0] + sb[2]).min(tb[0] + tb[2] - 3.0) - sb[0].max(tb[0] + 3.0);
+                        let iy = (sb[1] + sb[3]).min(tb[1] + tb[3] - 3.0) - sb[1].max(tb[1] + 3.0);
+                        (ix > 10.0 && iy > 2.5) || (iy > 10.0 && ix > 2.5)
+                    };
+                    if hits {
+                        hard_issues.push(json!({
+                            "code": "CONNECTOR_HITS_TEXT",
+                            "shape_id": sid,
+                            "shape_index": tid,
+                            "shape_box": sb,
+                            "text_box": tb
+                        }));
+                    }
+                }
+                continue;
+            }
+            if is_filled && matches!(preset, "rect" | "roundRect") {
+                let sx0 = sb[0];
+                let sy0 = sb[1];
+                let sx1 = sb[0] + sb[2];
+                let sy1 = sb[1] + sb[3];
+                let is_swatch = sb[2] <= 18.0 && sb[3] <= 18.0;
+                let is_hbar = sb[2] >= 18.0 && sb[3] >= 4.0 && sb[3] <= 40.0 && sb[2] <= 520.0;
+                if is_swatch || is_hbar {
+                    for &(tid, tb) in &boxes {
+                        let tx0 = tb[0];
+                        let ty0 = tb[1];
+                        let tx1 = tb[0] + tb[2];
+                        let ty1 = tb[1] + tb[3];
+                        let ix = sx1.min(tx1) - sx0.max(tx0);
+                        let iy = sy1.min(ty1) - sy0.max(ty0);
+                        if is_swatch && tb[2] >= 25.0 && ix > 1.0 && iy > 2.5 {
+                            hard_issues.push(json!({
+                                "code": "BAR_OVERLAPS_TEXT",
+                                "shape_id": sid,
+                                "shape_index": tid
+                            }));
+                        } else if is_hbar && iy > 4.0 && ix > 7.0 {
+                            let pokes_right = tx0 < sx1 - 6.0 && tx1 > sx1 + 7.0;
+                            let pokes_left = tx0 < sx0 - 7.0 && tx1 > sx0 + 6.0;
+                            if pokes_right || pokes_left {
+                                hard_issues.push(json!({
+                                    "code": "BAR_OVERLAPS_TEXT",
+                                    "shape_id": sid,
+                                    "shape_index": tid
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
             if sb[2] < 48.0 || sb[3] < 20.0 {
                 continue;
             }
@@ -1342,8 +1620,71 @@ fn run_restyle_qa(workspace: &Path, prep: &RestylePagePrep, slide_spec: &Value) 
         "text_count": texts.len(),
         "shape_count": slide_spec["shapes"].as_array().map(Vec::len).unwrap_or(0),
         "artwork_count": slide_spec["artwork"].as_array().map(Vec::len).unwrap_or(0),
-        "hard_issues": hard_issues
+        "hard_issues": hard_issues,
+        "warnings": []
     })
+}
+
+fn build_restyle_judge_prompt(
+    prep: &RestylePagePrep,
+    state: &RestylePageState,
+    shared_brief: &str,
+    min_score: u8,
+) -> (Vec<String>, String) {
+    let mut attachments = vec![prep.ref_ruler.clone()];
+    let mut legend = vec![if prep.has_external_reference {
+        "(1) target design reference with exact pt coordinate ruler"
+    } else {
+        "(1) original source slide with exact pt coordinate ruler"
+    }];
+    if let Some(r) = &state.last_render_jpg {
+        attachments.push(r.clone());
+        legend.push("(2) rendered restyled DeckCraft PPTX slide with the same pt ruler");
+    }
+    if let Some(d) = &state.last_diff_jpg {
+        attachments.push(d.clone());
+        legend.push("(3) pixel-diff overlay highlighting mismatched regions in red");
+    }
+    if let Some(b) = &state.last_blank_jpg {
+        attachments.push(b.clone());
+        legend.push("(4) text-stripped anti-cheat render (must show zero residual text)");
+    }
+    let [sw, sh] = prep.slide_size_pt;
+    let mut prompt = format!(
+        "Task: Independent visual audit of restyled slide {} (`{}`, build round {}/{MAX_BUILD_ROUNDS}, pass threshold: score >= {min_score} and zero hard QA issues).\n\
+        Images: {}.\n\
+        Slide size: `{sw} × {sh}` pt.\n\
+        Inspect Image (2) carefully:\n\
+        - Verify all bar lengths, progress ratios, dot counts, connectors, arrows, and dividers match the actual numbers and visual hierarchy (never inverted bars or misplaced curves).\n\
+        - Verify all text boxes are cleanly aligned, unclipped, legible (`Inter` + `Noto Sans SC`), and separated from background art, icons, bars, and borders.\n\
+        - Verify icons/artwork are unclipped with clean transparent edges and zero duplicate ghost text, and verify the text-stripped render shows zero residual text.\n\
+        Reply with ONLY one JSON object: {{\"pass\":true/false,\"score\":0..100,\"defects\":[\"[x,y,w,h] ...\"],\"harness_issue\":\"\"}} (omit `harness_issue` when none).\n",
+        prep.slide_index,
+        prep.page_id,
+        state.turn,
+        legend.join(", "),
+    );
+    if !shared_brief.trim().is_empty() {
+        prompt.push_str("\n[Restyle Brief]\n");
+        prompt.push_str(shared_brief.trim());
+        prompt.push('\n');
+    }
+    if let Some(vdiff) = &state.last_visual_diff {
+        prompt.push_str("\n[Objective Pixel Diff vs Target Reference]\n");
+        prompt.push_str(&serde_json::to_string(vdiff).unwrap_or_default());
+        prompt.push('\n');
+    }
+    if let Some(qa) = &state.last_qa {
+        prompt.push_str("\n[Deterministic QA Report]\n");
+        prompt.push_str(&serde_json::to_string(qa).unwrap_or_default());
+        prompt.push('\n');
+    }
+    if let Some(err) = &state.last_error {
+        prompt.push_str("\n[Previous Judge Output Error]\n");
+        prompt.push_str(err);
+        prompt.push('\n');
+    }
+    (attachments, prompt)
 }
 
 fn build_restyle_prompt(
@@ -1352,33 +1693,39 @@ fn build_restyle_prompt(
     state: &RestylePageState,
     phase: &str,
     shared_brief: &str,
+    min_score: u8,
 ) -> (Vec<String>, String) {
     let mut attachments = vec![prep.ref_ruler.clone()];
     let [sw, sh] = prep.slide_size_pt;
     let legend = if phase == "build" {
         if let Some(bg) = &prep.bg_preview {
             attachments.push(bg.clone());
-            "Images: (1) target/source slide with exact point-coordinate ruler, (2) replacement blank background."
+            "Images: (1) target/source slide with exact point-coordinate ruler, (2) replacement blank background.".to_string()
         } else {
-            "Image: (1) target/source slide with exact point-coordinate ruler."
+            "Image: (1) target/source slide with exact point-coordinate ruler.".to_string()
         }
     } else {
+        let mut parts = vec!["(1) target/source slide with pt ruler"];
         if let Some(r) = &state.last_render_jpg {
             attachments.push(r.clone());
+            parts.push("(2) your restyled DeckCraft render with the SAME pt ruler");
+        }
+        if let Some(d) = &state.last_diff_jpg {
+            attachments.push(d.clone());
+            parts.push("(3) pixel-diff overlay highlighting mismatched regions in red");
         }
         if let Some(b) = &state.last_blank_jpg {
             attachments.push(b.clone());
-            "Images: (1) target reference with pt ruler, (2) your restyled DeckCraft render with the SAME pt ruler, (3) text-hidden anti-cheat render."
-        } else {
-            "Images: (1) target reference with pt ruler, (2) your restyled DeckCraft render with the SAME pt ruler."
+            parts.push("(4) text-hidden anti-cheat render");
         }
+        format!("Images: {}.", parts.join(", "))
     };
 
     let mut prompt = if phase == "build" {
         let bg_guidance = if prep.background.is_some() {
             "BACKGROUND PLATE ATTACHED: Image (2) is ALREADY installed as the full-bleed slide background (paper grain + pre-drawn engineering line-art). Do NOT emit `canvas_color` and do NOT cover the pre-drawn illustrations or paper texture with opaque white cards. Add ONLY native vector data marks (bars, dots, connectors, hairlines, pills) and align text cleanly around the background art.\n"
         } else {
-            "STANDALONE RESTYLE (NO EXTERNAL BACKGROUND): Prefer refined editorial restraint (subtle warm neutral `canvas_color`, `0.75pt` hairlines, whitespace separation rather than heavy boxed cards). To preserve intricate technical line-art/hardware icons from the source slide, add `artwork` items referencing the TEXT-FREE source plate `\"image\":\"{src}\"` with `\"crop_pt\":[x,y,w,h]` in the EXACT `960×540 pt` ruler coordinates (keep `\"vectorize\":false` for fine 1px line-art illustrations so thin lines stay razor-sharp; use `\"vectorize\":true` only for bold solid-filled flat shapes/badges).\n"
+            "STANDALONE RESTYLE (NO EXTERNAL BACKGROUND): Prefer refined editorial restraint (subtle warm neutral `canvas_color`, `0.75pt` hairlines, whitespace separation rather than heavy boxed cards). To preserve intricate technical line-art/hardware icons from the source slide, add `artwork` items referencing the TEXT-FREE source plate `\"image\":\"{src}\"` with `\"crop_pt\":[x,y,w,h]` in the EXACT `960×540 pt` ruler coordinates (keep `\"vectorize\":false` so edge-background transparency + text erasure keep thin 1px line-art razor-sharp; use `\"vectorize\":true` ONLY for bold solid-filled flat logos).\n"
         }
         .replace("{src}", &prep.source_png);
         let layout_note = if prep.has_external_reference {
@@ -1387,27 +1734,28 @@ fn build_restyle_prompt(
             ""
         };
         format!(
-            "Task: Restyle slide {} (`{}`) of `{}` on pure-Rust DeckCraft + VectorCraft.\n\
+            "Task: Restyle slide {} (`{}`) of `{}` on pure-Rust DeckCraft (round 1/{MAX_BUILD_ROUNDS}, target judge score >= {min_score}).\n\
             {legend}\n\
             Slide size: `{sw} × {sh}` points (`units=\"pt\"`). Every `box` is `[x, y, width, height]` in points.\n\
             {bg_guidance}\
             {layout_note}\
-            PRE-LOADED SOURCE TEXTS: every `shape_index` listed below is ALREADY seeded with its original paragraphs/runs (and speaker notes are preserved verbatim). Use `latin_font:\"Inter\"` + `font:\"Noto Sans SC\"` for crisp Latin/CJK typography; send ONLY `upsert_texts` to reposition/restyle them, plus native `shapes` and optional `artwork`.\n\
+            PRE-LOADED SOURCE TEXTS: every `shape_index` listed below is ALREADY seeded with its original paragraphs/runs (and speaker notes are preserved verbatim). Use `latin_font:\"Inter\"` + `font:\"Noto Sans SC\"` for crisp Latin/CJK typography; send ONLY `upsert_texts` (optional `para_sizes_pt`/`para_colors`/`para_bolds` for multi-paragraph hero titles) to reposition/restyle them, plus native `shapes` and optional `artwork`.\n\
             Schema (ONE compact minified JSON object):\n\
             {{\n\
               \"canvas_color\":\"F2F0ED\",\n\
               \"upsert_texts\":[{{\"shape_index\":0,\"box\":[x,y,w,h],\"size_pt\":24,\"color\":\"352F2D\",\"emphasis_color\":\"86534A\",\"bold\":true,\"align\":\"left\",\"wrap\":true,\"latin_font\":\"Inter\",\"font\":\"Noto Sans SC\"}}],\n\
               \"shapes\":[{{\"id\":\"rule1\",\"preset\":\"rect\",\"box\":[24,62,912,0.75],\"color\":\"ACA198\",\"z\":-10}},{{\"id\":\"dots1\",\"preset\":\"ellipse\",\"box\":[420,210,9,9],\"color\":\"2D5A7B\",\"repeat\":{{\"cols\":5,\"dx\":14,\"filled\":4,\"empty_color\":\"none\",\"empty_border_color\":\"9E978E\"}}}}],\n\
-              \"artwork\":[{{\"id\":\"icon1\",\"image\":\"{}\",\"box\":[x,y,w,h],\"crop_pt\":[x,y,w,h],\"vectorize\":true}}]\n\
+              \"artwork\":[{{\"id\":\"icon1\",\"image\":\"{}\",\"box\":[x,y,w,h],\"crop_pt\":[x,y,w,h],\"vectorize\":false}}]\n\
             }}\n",
             prep.slide_index, prep.page_id, prep.source_pptx, prep.source_png
         )
     } else {
+        let next_round = (state.turn + 1).min(MAX_BUILD_ROUNDS);
         format!(
-            "Task: Self-review and polish restyled slide {} (`{}`) ({phase}).\n\
+            "Task: Repair restyled slide {} (`{}`) based on independent judge feedback and QA (round {next_round}/{MAX_BUILD_ROUNDS}, target judge score >= {min_score} and zero hard QA issues).\n\
             {legend}\n\
             Slide size: `{sw} × {sh}` points.\n\
-            Compare Image (2) against Image (1), fix any alignment/overlap/clipping or QA `hard_issues`. Spend at most 3 short bullets thinking; if clean, immediately reply ONLY `{{\"done\":true}}`; otherwise emit ONE compact delta patch (`upsert_texts`, `upsert_shapes`, `remove_shapes`, `upsert_artwork`, `remove_artwork`).\n",
+            Fix every judge defect, pixel-diff hotspot, and hard QA issue in ONE compact delta patch (`upsert_texts`, `upsert_shapes`, `remove_shapes`, `upsert_artwork`, `remove_artwork`). Your repaired slide will be re-verified by the independent judge.\n",
             prep.slide_index, prep.page_id
         )
     };
@@ -1447,6 +1795,16 @@ fn build_restyle_prompt(
         prompt.push_str(&serde_json::to_string(&compact).unwrap_or_default());
         prompt.push('\n');
     } else {
+        if let Some(judge) = &state.last_judge {
+            prompt.push_str("\n[Independent Judge Verdict — address every defect]\n");
+            prompt.push_str(&serde_json::to_string(judge).unwrap_or_default());
+            prompt.push('\n');
+        }
+        if let Some(vdiff) = &state.last_visual_diff {
+            prompt.push_str("\n[Objective Pixel Diff Hotspots]\n");
+            prompt.push_str(&serde_json::to_string(vdiff).unwrap_or_default());
+            prompt.push('\n');
+        }
         if let Some(qa) = &state.last_qa {
             prompt.push_str("\n[Deterministic QA]\n");
             prompt.push_str(&serde_json::to_string(qa).unwrap_or_default());
@@ -1481,8 +1839,39 @@ pub fn finalize_restyle(
     deliverable: &str,
 ) -> Result<Value> {
     let mut slides = Vec::with_capacity(page_ids.len());
+    let mut audit_rows = Vec::with_capacity(page_ids.len());
+    let mut all_harness_issues = Vec::new();
+    let mut approved_slides = 0usize;
+    let mut unapproved_slides = Vec::new();
     for pid in page_ids {
         let state = load_state(workspace, short_id, pid);
+        if state.approved {
+            approved_slides += 1;
+        } else {
+            unapproved_slides.push(pid.clone());
+        }
+        let hard_issues = state
+            .last_qa
+            .as_ref()
+            .and_then(|q| q["hard_issues"].as_array())
+            .map(Vec::len)
+            .unwrap_or(0);
+        for hi in &state.harness_issues {
+            let mut row = hi.clone();
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("page".into(), json!(pid));
+            }
+            all_harness_issues.push(row);
+        }
+        audit_rows.push(json!({
+            "id": pid,
+            "approved": state.approved,
+            "build_rounds": state.turn,
+            "hard_issues": hard_issues,
+            "judge": state.last_judge,
+            "visual_diff": state.last_visual_diff,
+            "harness_issues": state.harness_issues
+        }));
         let spec_rel = state
             .last_slide_spec_path
             .ok_or_else(|| eyre!("restyle slide `{pid}` has no built spec"))?;
@@ -1537,18 +1926,23 @@ pub fn finalize_restyle(
     .unwrap_or(Value::Null);
 
     Ok(json!({
-        "status": "assembled",
+        "status": if unapproved_slides.is_empty() { "assembled" } else { "assembled_with_unapproved_slides" },
         "workflow": "pptx_restyle",
         "deliverable": deliverable,
         "blank_deliverable": blank_pptx,
         "render_dir": render_dir,
         "slide_count": res["slide_count"],
         "restyled_slides": res["restyled_slides"],
+        "approved_slides": approved_slides,
+        "unapproved_slides": unapproved_slides,
         "preserved_text_boxes": res["preserved_text_boxes"],
         "preserved_notes_slides": res["preserved_notes_slides"],
         "native_shapes": res["native_shapes"],
         "vectorized_shapes": res["vectorized_shapes"],
-        "font_summary": inspect["font_summary"]
+        "vectorize_truncated_paths": res["vectorize_truncated_paths"],
+        "font_summary": inspect["font_summary"],
+        "harness_issues": all_harness_issues,
+        "pages": audit_rows
     }))
 }
 
@@ -1729,6 +2123,7 @@ mod tests {
             source_pptx: "inputs/deck.pptx".into(),
             slide_size_pt: [960.0, 540.0],
             source_png: ".octos/restyle/x/source-rendered/slide-007.png".into(),
+            ref_path: ".octos/restyle/x/source-rendered/slide-007.png".into(),
             has_external_reference: false,
             ref_ruler: ".octos/restyle/x/S07/ref-ruler.jpg".into(),
             background: None,
@@ -1875,5 +2270,62 @@ mod tests {
             snapped[1] + snapped[3] < 274.0,
             "stopped cleanly before external text barrier: {snapped:?}"
         );
+    }
+
+    #[test]
+    fn restyle_uses_shared_shape_normalizer_auto_excludes_text_and_handles_inline_remove() {
+        let prep = sample_prep();
+        let merged = merge_restyle_author(
+            json!({
+                "shapes": [
+                    {"id": "old_box", "preset": "rect", "box": [10, 10, 50, 50], "color": "FFFFFF"},
+                    {"id": "keep", "preset": "rect", "box": [10, 10, 50, 1], "color": "ACA198"}
+                ]
+            }),
+            json!({
+                "upsert_shapes": [
+                    {"id": "old_box", "remove": true},
+                    {"id": "up_line", "preset": "line", "box": [100, 300, 200, -120], "color": "345A60", "border_pt": 2.0}
+                ]
+            }),
+        );
+        let mut author = merged;
+        author["artwork"] = json!([{
+            "id": "icon1",
+            "image": prep.source_png,
+            "box": [16, 16, 120, 80],
+            "crop_pt": [16, 16, 120, 80],
+            "vectorize": false
+        }]);
+        author["texts"] = json!([{
+            "shape_index": 0,
+            "box": [20, 20, 400, 32],
+            "para_sizes_pt": [42.0, 76.0],
+            "para_colors": ["#352f2d", "#86534a"],
+            "para_bolds": [true, true]
+        }]);
+        let spec = normalize_slide_spec(Path::new("."), &prep, &author);
+        let shapes = spec["shapes"].as_array().unwrap();
+        assert!(
+            !shapes.iter().any(|s| s["id"] == "old_box"),
+            "inline remove:true must drop old_box: {shapes:?}"
+        );
+        let up = shapes.iter().find(|s| s["id"] == "up_line").unwrap();
+        assert_eq!(up["box"], json!([100.0, 180.0, 200.0, 120.0]));
+        assert_eq!(up["color"], "none");
+        assert_eq!(up["border_color"], "345A60");
+        assert_eq!(up["path"], "M 0.0 120.0 L 200.0 0.0");
+
+        let art = &spec["artwork"][0];
+        let ex = art["exclude_pt"].as_array().unwrap();
+        assert_eq!(
+            ex.len(),
+            1,
+            "overlapping source text box [20,20,400,32] auto-added to exclude_pt"
+        );
+        let t0 = &spec["texts"][0];
+        assert_eq!(t0["para_sizes_pt"], json!([42.0, 76.0]));
+        assert_eq!(t0["para_colors"], json!(["352F2D", "86534A"]));
+        assert_eq!(t0["para_bolds"], json!([true, true]));
     }
 }

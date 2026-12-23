@@ -84,6 +84,7 @@ pub struct TraceShapesOutput {
     pub shapes: Vec<NativeShape>,
     pub palette: Vec<String>,
     pub total_paths: usize,
+    pub truncated_paths: usize,
     pub command_count: usize,
 }
 
@@ -109,15 +110,18 @@ pub fn trace_rgba_to_shapes(
     );
 
     let mut pixels = rgba.to_vec();
-    let ignore_rgb =
-        opts.ignore_color
-            .as_deref()
-            .and_then(parse_hex_rgb)
-            .or(if opts.ignore_white {
-                Some([255, 255, 255])
+    let ignore_rgb = opts
+        .ignore_color
+        .as_deref()
+        .and_then(parse_hex_rgb)
+        .or_else(|| {
+            if opts.ignore_white {
+                sample_edge_bg_rgb(&pixels, img_w as usize, img_h as usize)
+                    .or(Some([255, 255, 255]))
             } else {
                 None
-            });
+            }
+        });
     if let Some(bg) = ignore_rgb {
         strip_edge_background_rgba(&mut pixels, img_w as usize, img_h as usize, bg);
     }
@@ -164,6 +168,7 @@ pub fn trace_rgba_to_shapes(
     }
 
     let max_shapes = opts.max_shapes.clamp(1, 512);
+    let truncated_paths = candidates.len().saturating_sub(max_shapes);
     if candidates.len() > max_shapes {
         candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
         candidates.truncate(max_shapes);
@@ -214,8 +219,51 @@ pub fn trace_rgba_to_shapes(
         shapes,
         palette: palette_set.into_iter().collect(),
         total_paths,
+        truncated_paths,
         command_count,
     })
+}
+
+/// Sample the dominant opaque border RGB color when >= 55% of crop perimeter pixels
+/// agree within Manhattan distance 24, so non-white paper backgrounds (e.g. `#F2F0ED`)
+/// strip cleanly without requiring an explicit `ignore_color`.
+fn sample_edge_bg_rgb(rgba: &[u8], w: usize, h: usize) -> Option<[u8; 3]> {
+    if w < 4 || h < 4 {
+        return None;
+    }
+    let mut rs = Vec::with_capacity(2 * (w + h));
+    let mut gs = Vec::with_capacity(2 * (w + h));
+    let mut bs = Vec::with_capacity(2 * (w + h));
+    let mut push = |x: usize, y: usize| {
+        let o = (y * w + x) * 4;
+        if rgba[o + 3] >= 200 {
+            rs.push(rgba[o]);
+            gs.push(rgba[o + 1]);
+            bs.push(rgba[o + 2]);
+        }
+    };
+    for x in 0..w {
+        push(x, 0);
+        push(x, h - 1);
+    }
+    for y in 1..(h - 1) {
+        push(0, y);
+        push(w - 1, y);
+    }
+    if rs.len() < 8 {
+        return None;
+    }
+    let mut sr = rs.clone();
+    let mut sg = gs.clone();
+    let mut sb = bs.clone();
+    sr.sort_unstable();
+    sg.sort_unstable();
+    sb.sort_unstable();
+    let med = [sr[sr.len() / 2], sg[sg.len() / 2], sb[sb.len() / 2]];
+    let matched = (0..rs.len())
+        .filter(|&i| rgb_manhattan([rs[i], gs[i], bs[i]], med) <= 24)
+        .count();
+    ((matched as f64) / (rs.len() as f64) >= 0.55).then_some(med)
 }
 
 fn build_vtracer_config(opts: &VectorizeOptions) -> Config {
@@ -464,6 +512,7 @@ pub fn trace_action(ctx: &Context, r: &Value) -> Result<Value> {
         "palette": out.palette,
         "total_paths": out.total_paths,
         "emitted_shapes": out.shapes.len(),
+        "truncated_paths": out.truncated_paths,
         "command_count": out.command_count,
         "shapes": out.shapes
     });

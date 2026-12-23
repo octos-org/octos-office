@@ -310,3 +310,56 @@ fn restyle_extracts_manuscript_and_preserves_text_runs_and_speaker_notes() {
     assert_eq!(txt_shape.text.as_ref().unwrap().paragraphs[0].runs.len(), 2);
     assert!(dir.path().join("restyled-rendered/slide-001.png").is_file());
 }
+
+#[test]
+fn vector_trace_auto_strips_tinted_paper_bg_and_reports_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Context::new(dir.path()).unwrap();
+    // Warm KDN paper background (#F2F0ED) with two distinct solid badges.
+    let mut img = image::RgbImage::from_pixel(160, 100, image::Rgb([0xF2, 0xF0, 0xED]));
+    for y in 20..80 {
+        for x in 20..70 {
+            img.put_pixel(x, y, image::Rgb([0x42, 0x5D, 0x64]));
+        }
+        for x in 90..140 {
+            img.put_pixel(x, y, image::Rgb([0x86, 0x53, 0x4A]));
+        }
+    }
+    img.save(dir.path().join("warm-icon.png")).unwrap();
+
+    // Auto edge background sampling drops #F2F0ED without explicit ignore_color.
+    let full = ctx
+        .execute(json!({
+            "action": "trace_vectors",
+            "input": "warm-icon.png",
+            "colors": 4
+        }))
+        .unwrap();
+    assert_eq!(full["truncated_paths"], 0);
+    let palette: Vec<&str> = full["palette"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        !palette.contains(&"F2F0ED"),
+        "tinted paper bg must be auto-stripped: {palette:?}"
+    );
+    assert!(full["emitted_shapes"].as_u64().unwrap() >= 2);
+
+    // Tight max_shapes=1 reports non-zero truncated_paths instead of silently dropping shapes.
+    let capped = ctx
+        .execute(json!({
+            "action": "trace_vectors",
+            "input": "warm-icon.png",
+            "colors": 4,
+            "max_shapes": 1
+        }))
+        .unwrap();
+    assert_eq!(capped["emitted_shapes"], 1);
+    assert!(
+        capped["truncated_paths"].as_u64().unwrap() >= 1,
+        "expected truncated_paths >= 1: {capped}"
+    );
+}

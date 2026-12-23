@@ -101,6 +101,14 @@ pub struct RestyleArtwork {
     pub rotation: f64,
     #[serde(default)]
     pub z: Option<i32>,
+    /// When `true` (default), turns uniform exterior border background transparent so cropped
+    /// icons/line-art blend seamlessly onto tinted paper canvases without rectangular seams.
+    #[serde(default = "default_true")]
+    pub transparent_bg: bool,
+    /// Optional `[x, y, w, h]` rectangles in slide points (e.g. overlapping source text boxes)
+    /// smoothly inpainted out of the cropped image before composition.
+    #[serde(default)]
+    pub exclude_pt: Vec<[f64; 4]>,
     /// When enabled, traces the artwork into editable native OOXML `a:custGeom` shapes.
     #[serde(default)]
     pub vectorize: Option<VectorizeSpec>,
@@ -115,13 +123,22 @@ pub struct RestyleTextPlacement {
     pub bounds: [f64; 4],
     #[serde(default)]
     pub size_pt: Option<f64>,
+    /// Optional per-paragraph font size overrides (pt), matching paragraph order.
+    #[serde(default)]
+    pub para_sizes_pt: Vec<f64>,
     #[serde(default)]
     pub color: Option<String>,
+    /// Optional per-paragraph color overrides (`#RRGGBB`), matching paragraph order.
+    #[serde(default)]
+    pub para_colors: Vec<String>,
     /// Optional color override applied specifically to runs that were already bold in the source.
     #[serde(default)]
     pub emphasis_color: Option<String>,
     #[serde(default)]
     pub bold: Option<bool>,
+    /// Optional per-paragraph bold overrides, matching paragraph order.
+    #[serde(default)]
+    pub para_bolds: Vec<bool>,
     #[serde(default)]
     pub italic: Option<bool>,
     #[serde(default)]
@@ -394,6 +411,7 @@ pub fn restyle(ctx: &Context, r: &Value) -> Result<Value> {
     let mut preserved_text_boxes = 0usize;
     let mut emitted_shapes = 0usize;
     let mut vectorized_shapes = 0usize;
+    let mut vectorize_truncated_paths = 0usize;
 
     for sspec in &spec.slides {
         ensure!(
@@ -492,35 +510,65 @@ pub fn restyle(ctx: &Context, r: &Value) -> Result<Value> {
         for (a_idx, art) in sspec.artwork.iter().enumerate() {
             let img_path = ctx.path(&art.image)?;
             let img = crate::review::load_image(ctx, &img_path)?;
-            let cropped = if let Some([cx, cy, cw, ch]) = art.crop_px {
-                let x0 = cx.min(img.width().saturating_sub(1));
-                let y0 = cy.min(img.height().saturating_sub(1));
-                let w = cw.min(img.width() - x0).max(1);
-                let h = ch.min(img.height() - y0).max(1);
-                img.crop_imm(x0, y0, w, h)
+            let img_w = img.width();
+            let img_h = img.height();
+            let (crop_x0, crop_y0, cropped) = if let Some([cx, cy, cw, ch]) = art.crop_px {
+                let x0 = cx.min(img_w.saturating_sub(1));
+                let y0 = cy.min(img_h.saturating_sub(1));
+                let w = cw.min(img_w - x0).max(1);
+                let h = ch.min(img_h - y0).max(1);
+                (x0, y0, img.crop_imm(x0, y0, w, h))
             } else if let Some([px, py, pw, ph]) = art.crop_pt {
-                let sx = f64::from(img.width()) / doc.slide_size.width.max(1.0);
-                let sy = f64::from(img.height()) / doc.slide_size.height.max(1.0);
-                let x0 = ((px * sx).floor().max(0.0) as u32).min(img.width().saturating_sub(1));
-                let y0 = ((py * sy).floor().max(0.0) as u32).min(img.height().saturating_sub(1));
-                let w = ((pw * sx).ceil().max(1.0) as u32)
-                    .min(img.width() - x0)
-                    .max(1);
-                let h = ((ph * sy).ceil().max(1.0) as u32)
-                    .min(img.height() - y0)
-                    .max(1);
-                img.crop_imm(x0, y0, w, h)
+                let sx = f64::from(img_w) / doc.slide_size.width.max(1.0);
+                let sy = f64::from(img_h) / doc.slide_size.height.max(1.0);
+                let x0 = ((px * sx).floor().max(0.0) as u32).min(img_w.saturating_sub(1));
+                let y0 = ((py * sy).floor().max(0.0) as u32).min(img_h.saturating_sub(1));
+                let w = ((pw * sx).ceil().max(1.0) as u32).min(img_w - x0).max(1);
+                let h = ((ph * sy).ceil().max(1.0) as u32).min(img_h - y0).max(1);
+                (x0, y0, img.crop_imm(x0, y0, w, h))
             } else {
-                img
+                (0, 0, img)
             };
+            let mut area = cropped.to_rgba8();
+            if !art.exclude_pt.is_empty() {
+                let sx = f64::from(img_w) / doc.slide_size.width.max(1.0);
+                let sy = f64::from(img_h) / doc.slide_size.height.max(1.0);
+                let cw = area.width() as usize;
+                let ch = area.height() as usize;
+                let mut excluded = vec![false; cw * ch];
+                let mut any_excluded = false;
+                for &[ex, ey, ew, eh] in &art.exclude_pt {
+                    if ![ex, ey, ew, eh].iter().all(|v| v.is_finite()) || ew <= 0.0 || eh <= 0.0 {
+                        continue;
+                    }
+                    let rx0 = ((ex * sx).floor().max(0.0) as u32).saturating_sub(2);
+                    let ry0 = ((ey * sy).floor().max(0.0) as u32).saturating_sub(2);
+                    let rx1 = (((ex + ew) * sx).ceil().max(1.0) as u32 + 2).min(img_w);
+                    let ry1 = (((ey + eh) * sy).ceil().max(1.0) as u32 + 2).min(img_h);
+                    let lx0 = rx0.max(crop_x0);
+                    let ly0 = ry0.max(crop_y0);
+                    let lx1 = rx1.min(crop_x0 + area.width());
+                    let ly1 = ry1.min(crop_y0 + area.height());
+                    for row in ly0..ly1 {
+                        for col in lx0..lx1 {
+                            excluded
+                                [((row - crop_y0) as usize) * cw + ((col - crop_x0) as usize)] =
+                                true;
+                            any_excluded = true;
+                        }
+                    }
+                }
+                if any_excluded {
+                    crate::source_artwork::inpaint_excluded_regions(&mut area, &excluded);
+                }
+            }
             let z = art.z.unwrap_or(0);
             if let Some(vspec) = &art.vectorize
                 && vspec.is_enabled()
             {
-                let rgba = cropped.to_rgba8();
-                let (vw, vh) = rgba.dimensions();
+                let (vw, vh) = area.dimensions();
                 let traced = trace_rgba_to_shapes(
-                    rgba.as_raw(),
+                    area.as_raw(),
                     vw,
                     vh,
                     art.bounds,
@@ -528,10 +576,15 @@ pub fn restyle(ctx: &Context, r: &Value) -> Result<Value> {
                     &vspec.options(),
                     Some(z),
                 )?;
+                vectorize_truncated_paths += traced.truncated_paths;
                 prepared_art.push((z, a_idx, PreparedArt::Vectorized(traced.shapes)));
             } else {
+                if art.transparent_bg {
+                    crate::source_artwork::strip_uniform_outer_background(&mut area);
+                }
                 let mut png_bytes = std::io::Cursor::new(Vec::new());
-                cropped.write_to(&mut png_bytes, image::ImageFormat::Png)?;
+                image::DynamicImage::ImageRgba8(area)
+                    .write_to(&mut png_bytes, image::ImageFormat::Png)?;
                 let media = doc
                     .add_media(
                         &format!("restyle-s{:02}-art-{}", sspec.slide_index, art.id),
@@ -732,6 +785,7 @@ pub fn restyle(ctx: &Context, r: &Value) -> Result<Value> {
         "preserved_notes_slides": preserved_notes_slides,
         "native_shapes": emitted_shapes,
         "vectorized_shapes": vectorized_shapes,
+        "vectorize_truncated_paths": vectorize_truncated_paths,
         "renders": renders
     }))
 }
@@ -776,6 +830,12 @@ fn apply_restyle_to_text_shape(
         .map(|h| model::Rgba::from_hex(h).context("invalid restyle emphasis_color"))
         .transpose()?;
 
+    let para_colors: Vec<Option<model::Rgba>> = tp
+        .para_colors
+        .iter()
+        .map(|h| model::Rgba::from_hex(h))
+        .collect();
+
     if let Some(tb) = &mut sh.text {
         tb.body = BodyProps {
             inset_l: Some(0.0),
@@ -791,7 +851,7 @@ fn apply_restyle_to_text_shape(
             autofit: Some(AutoFit::None),
             ..Default::default()
         };
-        for p in &mut tb.paragraphs {
+        for (pi, p) in tb.paragraphs.iter_mut().enumerate() {
             if let Some(al) = tp.align.as_deref() {
                 p.props.align = Some(match al {
                     "center" => Align::Center,
@@ -806,23 +866,31 @@ fn apply_restyle_to_text_shape(
             {
                 p.props.line_spacing = Some(Spacing::Pct(ls));
             }
+            let p_size = tp
+                .para_sizes_pt
+                .get(pi)
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .or(tp.size_pt);
+            let p_bold = tp.para_bolds.get(pi).copied().or(tp.bold);
+            let p_color = para_colors.get(pi).copied().flatten().or(base_color);
             for run in &mut p.runs {
                 let was_bold = run.props.bold == Some(true);
-                if let Some(b) = tp.bold {
+                if let Some(b) = p_bold {
                     run.props.bold = Some(b);
                 }
                 if let Some(i) = tp.italic {
                     run.props.italic = Some(i);
                 }
-                if let Some(sz) = tp.size_pt
+                if let Some(sz) = p_size
                     && sz.is_finite()
                     && sz > 0.0
                 {
                     run.props.size = Some(sz.clamp(5.0, 200.0));
                 }
                 if let Some(c) = em_color
-                    .filter(|_| was_bold && tp.bold.is_none())
-                    .or(base_color)
+                    .filter(|_| was_bold && p_bold.is_none())
+                    .or(p_color)
                 {
                     run.props.fill = Some(Fill::solid(ColorRef::rgb(c)));
                 }
