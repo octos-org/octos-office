@@ -10,6 +10,8 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use eyre::{Context as _, Result, bail, eyre};
 use serde::{Deserialize, Serialize};
@@ -17,11 +19,30 @@ use serde_json::{Map, Value, json};
 
 use crate::{pptx_bridge, pptx_direct};
 
+pub const MODE_CODE: &str = "code";
+pub const MODE_JSON: &str = "json";
+
 const PREVIEW_WIDTH: u32 = 1376;
 const MAX_BUILD_ROUNDS: u32 = 4;
 const MAX_ATTEMPTS: u32 = 10;
 const MAX_ERROR_CHARS: usize = 2000;
 const MAX_NEXT_JOBS_BYTES: usize = 180_000;
+const RUST_EXEC_TIMEOUT: Duration = Duration::from_secs(15);
+
+const RESTYLE_CODE_SYSTEM_PROMPT: &str = "\
+You are an editorial presentation designer & Rust engineer restyling an existing PowerPoint deck directly on the pure-Rust DeckCraft engine (zero Python).\n\
+Output ONLY one complete, self-contained Edition 2024 Rust program (`include!(\"restyle_sdk.rs\"); fn main() { ... }`) — no prose outside the code block.\n\
+Code craft rule: use `for` loops, slices, and small helper functions for tables, rows, charts, and dot matrices so your program stays compact (~4–10 KB) and maintainable. Compute coordinates cleanly in `pt` (`960×540` canvas).\n\
+Visual craft rule: favor editorial restraint, generous whitespace, and hairline (`0.75pt`) dividers over heavy dark fills or bordered cards. When a blank `background` plate is supplied, NEVER paint an opaque shape over any pre-drawn icon listed in `[Blank-Plate Icon Clusters]` — keep outer container frames transparent (`fill(\"none\").border(RULE, 0.7)`) so every blank-plate illustration stays 100% uncovered.\n\
+Typography rule: `restyle_sdk.rs` defaults to `Noto Sans SC` + `Inter`. Preserve EVERY `shape_index` from `[Source Manuscript Text Shapes]` verbatim (speaker notes are preserved automatically). Ensure `wrap(true)` on multiline descriptions and give narrow columns enough width so text never overflows or wraps to 1–2 chars/line.\n\
+End `main()` with `emit_slide_spec(slide_index, background_or_hex, &shapes, &texts);` (or `build_and_audit(slide_index, background_or_hex, &shapes, &texts);`).";
+
+const RESTYLE_CODE_SDK_SUMMARY: &str = "\
+SDK (`include!(\"restyle_sdk.rs\");`, zero dependencies, Edition 2024):\n\
+- Palette constants: `INK` (#352F2D), `SLATE` (#425D64), `CLAY` (#86534A), `MUTED` (#615952), `RULE` (#ACA198), `ROSE` (#C9A79E), `MIST` (#AAB5B7), `PINK` (#EFDFDA), `ICE` (#DBE3E5), `PAPER` (#F5F2EE), `WHITE` (#FFFFFF) — or any `\"#RRGGBB\"` hex string.\n\
+- Text builder: `txt(shape_index, x, y, w, h).size(pt).color(hex).bold(bool).italic(bool).align(\"left|center|right\").anchor(\"top|middle|bottom\").wrap(bool).line_spacing(f).rot(deg).para_sizes(&[...]).para_colors(&[...]).para_bolds(&[...]).emphasis(hex)`\n\
+- Shape builders (id accepts `&str` or integer): `rect(id, x, y, w, h).fill(hex_or_none).border(hex, pt).radius(pt).dash(\"dash|dot\").z(i32).rot(deg)`, `dot(id, cx, cy, r, fill)`, `seg(id, x0, y0, x1, y1, color, pt)`, `hline(id, x0, x1, y, color, pt)`, `vline(id, x, y0, y1, color, pt)`, `arrow(id, x0, y0, x1, y1, color, pt)`, `arc(id, cx, cy, rx, ry, deg0, deg1, color, pt)` (plus `.path(\"M ... L ...\")`, `.head_end(\"triangle\")`, `.tail_end(\"triangle\")`, `.no_arrow()`).\n\
+- Emit: `emit_slide_spec(slide_index, bg_path_or_hex_color, &shapes, &texts);`";
 
 const RESTYLE_SYSTEM_PROMPT: &str = "\
 You are an editorial presentation designer & engineer restyling an existing PowerPoint deck directly on the pure-Rust DeckCraft engine.\n\
@@ -71,6 +92,10 @@ pub struct RestylePagePrep {
     pub background: Option<String>,
     #[serde(default)]
     pub bg_preview: Option<String>,
+    #[serde(default)]
+    pub blank_clusters: Vec<[f64; 4]>,
+    #[serde(default)]
+    pub sdk_rel: Option<String>,
     pub has_notes: bool,
     pub source_texts: Vec<Value>,
 }
@@ -99,15 +124,21 @@ pub struct RestylePageState {
     #[serde(default)]
     pub last_author_path: Option<String>,
     #[serde(default)]
+    pub last_code_path: Option<String>,
+    #[serde(default)]
     pub last_slide_spec_path: Option<String>,
     #[serde(default)]
     pub last_render_jpg: Option<String>,
+    #[serde(default)]
+    pub last_compare_jpg: Option<String>,
     #[serde(default)]
     pub last_diff_jpg: Option<String>,
     #[serde(default)]
     pub last_blank_jpg: Option<String>,
     #[serde(default)]
     pub last_visual_diff: Option<Value>,
+    #[serde(default)]
+    pub last_engine_audits: Option<Value>,
     #[serde(default)]
     pub last_qa: Option<Value>,
     #[serde(default)]
@@ -167,16 +198,33 @@ fn save_state(
 }
 
 /// Extract the full DeckCraft manuscript + rendered source slides and prepare per-slide
-/// point-coordinate ruler overlays in parallel. Returns the ordered list of page IDs (`S01`, ...).
+/// point-coordinate ruler overlays, blank-plate icon clusters, and pure-Rust `restyle_sdk.rs`
+/// (in `code` mode). Returns the ordered list of page IDs (`S01`, ...).
 pub fn prepare_restyle(
     workspace: &Path,
     short_id: &str,
     coordinator: &str,
     source_pptx: &str,
     pages_override: &[RestylePageInput],
+    mode: &str,
 ) -> Result<Vec<String>> {
     let base_rel = root_dir_rel(short_id);
     fs::create_dir_all(workspace.join(&base_rel))?;
+
+    let sdk_rel = if mode == MODE_CODE {
+        let rel = format!("{base_rel}/restyle_sdk.rs");
+        let emitted = pptx_bridge::run_pptx_tool(
+            workspace,
+            json!({ "action": "restyle_sdk", "output": rel }),
+            Some(coordinator),
+        )?;
+        if emitted["tool_success"] == false {
+            bail!("restyle_sdk emit failed: {emitted}");
+        }
+        Some(rel)
+    } else {
+        None
+    };
 
     let manuscript_rel = format!("{base_rel}/manuscript.json");
     let source_render_rel = format!("{base_rel}/source-rendered");
@@ -248,14 +296,40 @@ pub fn prepare_restyle(
             sh.round().max(1.0) as u32,
         )?;
 
-        let bg_preview = if let Some(bg) = &t.background {
+        let (bg_preview, blank_clusters) = if let Some(bg) = &t.background {
             let bg_img = image::open(workspace.join(bg))
                 .wrap_err_with(|| format!("open restyle background `{bg}`"))?;
             let prev_rel = format!("{dir_rel}/bg-1376.jpg");
             pptx_direct::save_jpeg_preview(&bg_img, &workspace.join(&prev_rel), PREVIEW_WIDTH)?;
-            Some(prev_rel)
+            let clusters = pptx_bridge::run_pptx_tool(
+                workspace,
+                json!({
+                    "action": "blank_clusters",
+                    "image": bg,
+                    "slide_size_pt": [sw, sh]
+                }),
+                Some(coordinator),
+            )
+            .ok()
+            .and_then(|v| {
+                v["clusters"].as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| {
+                            let a = c.as_array().filter(|a| a.len() == 4)?;
+                            Some([
+                                a[0].as_f64()?,
+                                a[1].as_f64()?,
+                                a[2].as_f64()?,
+                                a[3].as_f64()?,
+                            ])
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .unwrap_or_default();
+            (Some(prev_rel), clusters)
         } else {
-            None
+            (None, Vec::new())
         };
 
         let sinfo = &slides_arr[t.slide_index - 1];
@@ -273,6 +347,8 @@ pub fn prepare_restyle(
             ref_ruler: ref_ruler_rel,
             background: t.background.clone(),
             bg_preview,
+            blank_clusters,
+            sdk_rel: sdk_rel.clone(),
             has_notes,
             source_texts,
         };
@@ -298,6 +374,7 @@ pub fn step_restyle(
     short_id: &str,
     coordinator: &str,
     page_ids: &[String],
+    mode: &str,
     shared_brief: &str,
     effort: &str,
     temperature: f64,
@@ -327,6 +404,7 @@ pub fn step_restyle(
                             short_id,
                             coordinator,
                             &pid,
+                            mode,
                             state,
                             reply_rel,
                             min_score,
@@ -423,15 +501,34 @@ pub fn step_restyle(
                 } else {
                     "repair"
                 };
-                let (attachments, prompt) =
-                    build_restyle_prompt(workspace, &prep, &state, phase, shared_brief, min_score);
+                let (sys_prompt, attachments, prompt) = if mode == MODE_CODE {
+                    let (att, pr) = build_restyle_code_prompt(
+                        workspace,
+                        &prep,
+                        &state,
+                        phase,
+                        shared_brief,
+                        min_score,
+                    );
+                    (RESTYLE_CODE_SYSTEM_PROMPT, att, pr)
+                } else {
+                    let (att, pr) = build_restyle_prompt(
+                        workspace,
+                        &prep,
+                        &state,
+                        phase,
+                        shared_brief,
+                        min_score,
+                    );
+                    (RESTYLE_SYSTEM_PROMPT, att, pr)
+                };
                 json!({
                     "item": pid,
                     "phase": phase,
                     "role": "author",
                     "identity": format!("session:restyle-{short_id}-{pid}-author"),
                     "serial_group": Value::Null,
-                    "system_instructions": RESTYLE_SYSTEM_PROMPT,
+                    "system_instructions": sys_prompt,
                     "attachments": attachments,
                     "prompt": prompt,
                     "allowed_tools": [],
@@ -630,11 +727,13 @@ fn merge_restyle_author(prev: Value, patch: Value) -> Value {
     Value::Object(base)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_restyle_reply(
     workspace: &Path,
     short_id: &str,
     coordinator: &str,
     page_id: &str,
+    mode: &str,
     mut state: RestylePageState,
     reply_rel: String,
     min_score: u8,
@@ -650,50 +749,85 @@ fn process_restyle_reply(
     }
 
     let prep = load_prep(workspace, short_id, page_id)?;
-    let parsed = match pptx_direct::extract_json_object(&raw) {
-        Ok(v) => v,
-        Err(err) => {
-            state.last_error = Some(truncate_str(&format!("{err:#}"), MAX_ERROR_CHARS));
-            if state.attempts >= MAX_ATTEMPTS && state.last_slide_spec_path.is_some() {
-                state.done = true;
-                state.stage = RestyleStage::Done;
-            }
-            return save_state(workspace, short_id, page_id, &state);
-        }
-    };
-
+    let dir_rel = page_dir_rel(short_id, page_id);
     let author_phase = if state.stage == RestyleStage::Build {
         "build"
     } else {
         "repair"
     };
-    for issue in pptx_direct::extract_harness_issues(&parsed) {
-        state.harness_issues.push(json!({
-            "attempt": attempt,
-            "role": "author",
-            "phase": author_phase,
-            "issue": issue
-        }));
-    }
 
-    let prev = state
-        .last_author_path
-        .as_deref()
-        .and_then(|p| fs::read(workspace.join(p)).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_else(|| seed_restyle_author(&prep));
+    let (merged, author_rel_opt) = if mode == MODE_CODE {
+        let code = match extract_rust_source(&raw).and_then(|src| {
+            validate_restyle_rust_source(&src)?;
+            Ok(src)
+        }) {
+            Ok(c) => c,
+            Err(err) => {
+                state.last_error = Some(truncate_str(&format!("{err:#}"), MAX_ERROR_CHARS));
+                if state.attempts >= MAX_ATTEMPTS && state.last_slide_spec_path.is_some() {
+                    state.done = true;
+                    state.stage = RestyleStage::Done;
+                }
+                return save_state(workspace, short_id, page_id, &state);
+            }
+        };
+        let code_dir_rel = format!("{dir_rel}/code-a{attempt}");
+        let code_file_rel = format!("{code_dir_rel}/build_slide.rs");
+        fs::create_dir_all(workspace.join(&code_dir_rel))?;
+        fs::write(workspace.join(&code_file_rel), &code)?;
+        state.last_code_path = Some(code_file_rel);
 
-    let merged = merge_restyle_author(prev, parsed);
+        let parsed = match compile_and_run_restyle_code(workspace, &prep, &code_dir_rel) {
+            Ok(v) => v,
+            Err(err) => {
+                state.last_error = Some(truncate_str(&format!("{err:#}"), MAX_ERROR_CHARS));
+                if state.attempts >= MAX_ATTEMPTS && state.last_slide_spec_path.is_some() {
+                    state.done = true;
+                    state.stage = RestyleStage::Done;
+                }
+                return save_state(workspace, short_id, page_id, &state);
+            }
+        };
+        (parsed, None)
+    } else {
+        let parsed = match pptx_direct::extract_json_object(&raw) {
+            Ok(v) => v,
+            Err(err) => {
+                state.last_error = Some(truncate_str(&format!("{err:#}"), MAX_ERROR_CHARS));
+                if state.attempts >= MAX_ATTEMPTS && state.last_slide_spec_path.is_some() {
+                    state.done = true;
+                    state.stage = RestyleStage::Done;
+                }
+                return save_state(workspace, short_id, page_id, &state);
+            }
+        };
+        for issue in pptx_direct::extract_harness_issues(&parsed) {
+            state.harness_issues.push(json!({
+                "attempt": attempt,
+                "role": "author",
+                "phase": author_phase,
+                "issue": issue
+            }));
+        }
+        let prev = state
+            .last_author_path
+            .as_deref()
+            .and_then(|p| fs::read(workspace.join(p)).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| seed_restyle_author(&prep));
+        let merged = merge_restyle_author(prev, parsed);
+        let author_rel = format!("{dir_rel}/author-a{attempt}.json");
+        fs::write(
+            workspace.join(&author_rel),
+            serde_json::to_vec_pretty(&merged)?,
+        )?;
+        (merged, Some(author_rel))
+    };
+
     let slide_spec = normalize_slide_spec(workspace, &prep, &merged);
 
-    let dir_rel = page_dir_rel(short_id, page_id);
-    let author_rel = format!("{dir_rel}/author-a{attempt}.json");
     let slide_spec_rel = format!("{dir_rel}/slide-spec-a{attempt}.json");
     let single_restyle_rel = format!("{dir_rel}/restyle-a{attempt}.json");
-    fs::write(
-        workspace.join(&author_rel),
-        serde_json::to_vec_pretty(&merged)?,
-    )?;
     fs::write(
         workspace.join(&slide_spec_rel),
         serde_json::to_vec_pretty(&slide_spec)?,
@@ -710,20 +844,23 @@ fn process_restyle_reply(
     let out_pptx_rel = format!("{dir_rel}/preview-a{attempt}.pptx");
     let blank_pptx_rel = format!("{dir_rel}/blank-a{attempt}.pptx");
     let render_dir_rel = format!("{dir_rel}/render-a{attempt}");
-    let built = match pptx_bridge::run_pptx_tool(
-        workspace,
-        json!({
-            "action": "restyle",
-            "source": prep.source_pptx,
-            "spec": single_restyle_rel,
-            "output": out_pptx_rel,
-            "blank_output": blank_pptx_rel,
-            "render_dir": render_dir_rel,
-            "render_pages": [prep.slide_index],
-            "width": PREVIEW_WIDTH
-        }),
-        Some(coordinator),
-    ) {
+    let compare_jpg_rel = format!("{dir_rel}/compare-a{attempt}.jpg");
+    let mut restyle_req = json!({
+        "action": "restyle",
+        "source": prep.source_pptx,
+        "spec": single_restyle_rel,
+        "output": out_pptx_rel,
+        "blank_output": blank_pptx_rel,
+        "render_dir": render_dir_rel,
+        "render_pages": [prep.slide_index],
+        "width": PREVIEW_WIDTH,
+        "compact": true
+    });
+    if prep.has_external_reference && !prep.ref_path.is_empty() {
+        restyle_req["reference"] = json!(prep.ref_path);
+        restyle_req["compare_jpg"] = json!(compare_jpg_rel);
+    }
+    let built = match pptx_bridge::run_pptx_tool(workspace, restyle_req, Some(coordinator)) {
         Ok(v) if v["tool_success"] != false => v,
         Ok(v) => {
             state.last_error = Some(truncate_str(&v.to_string(), MAX_ERROR_CHARS));
@@ -743,6 +880,17 @@ fn process_restyle_reply(
         }
     };
     let truncated_vec_paths = built["vectorize_truncated_paths"].as_u64().unwrap_or(0);
+    let engine_audit_opt = built
+        .get("audits")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .cloned();
+    let compare_opt = built
+        .get("compare_jpg")
+        .and_then(Value::as_str)
+        .filter(|rel| workspace.join(rel).is_file())
+        .map(str::to_string);
+    let engine_vdiff = built.get("visual_diff").filter(|v| v.is_object()).cloned();
 
     let slide_png = workspace.join(format!(
         "{render_dir_rel}/slide-{:03}.png",
@@ -751,7 +899,7 @@ fn process_restyle_reply(
     let render_jpg_rel = format!("{dir_rel}/render-a{attempt}.jpg");
     let diff_jpg_rel = format!("{dir_rel}/diff-a{attempt}.jpg");
     let mut diff_opt = None;
-    let mut visual_diff_val = None;
+    let mut visual_diff_val = engine_vdiff;
     let sw_u = prep.slide_size_pt[0].round().max(1.0) as u32;
     let sh_u = prep.slide_size_pt[1].round().max(1.0) as u32;
     if slide_png.is_file() {
@@ -787,7 +935,9 @@ fn process_restyle_reply(
                 sh_u,
             )?;
             diff_opt = Some(diff_jpg_rel);
-            visual_diff_val = Some(diff_json);
+            if visual_diff_val.is_none() {
+                visual_diff_val = Some(diff_json);
+            }
         }
     }
 
@@ -817,6 +967,9 @@ fn process_restyle_reply(
     };
 
     let mut qa = run_restyle_qa(workspace, &prep, &slide_spec);
+    if let Some(eng) = &engine_audit_opt {
+        merge_engine_audits_into_qa(&mut qa, eng);
+    }
     if truncated_vec_paths > 0
         && let Some(warnings) = qa.get_mut("warnings").and_then(Value::as_array_mut)
     {
@@ -829,12 +982,16 @@ fn process_restyle_reply(
 
     state.turn += 1;
     state.last_error = None;
-    state.last_author_path = Some(author_rel);
+    if let Some(ar) = author_rel_opt {
+        state.last_author_path = Some(ar);
+    }
     state.last_slide_spec_path = Some(slide_spec_rel);
     state.last_render_jpg = Some(render_jpg_rel);
+    state.last_compare_jpg = compare_opt;
     state.last_diff_jpg = diff_opt;
     state.last_blank_jpg = blank_opt;
     state.last_visual_diff = visual_diff_val;
+    state.last_engine_audits = engine_audit_opt;
     state.last_qa = Some(qa);
 
     // Every completed restyle build goes to the independent visual judge (never self-approved).
@@ -1631,23 +1788,40 @@ fn build_restyle_judge_prompt(
     shared_brief: &str,
     min_score: u8,
 ) -> (Vec<String>, String) {
-    let mut attachments = vec![prep.ref_ruler.clone()];
-    let mut legend = vec![if prep.has_external_reference {
-        "(1) target design reference with exact pt coordinate ruler"
+    let mut attachments = Vec::new();
+    let mut legend = Vec::new();
+    if let Some(cmp) = &state.last_compare_jpg {
+        attachments.push(cmp.clone());
+        legend.push("(1) side-by-side comparison [TARGET DESIGN | YOUR PURE-RUST RENDER]");
+        attachments.push(prep.ref_ruler.clone());
+        legend.push("(2) target design reference with exact pt coordinate ruler");
+        if let Some(d) = &state.last_diff_jpg {
+            attachments.push(d.clone());
+            legend.push("(3) pixel-diff overlay highlighting mismatched regions in red");
+        }
+        if let Some(b) = &state.last_blank_jpg {
+            attachments.push(b.clone());
+            legend.push("(4) text-stripped anti-cheat render (must show zero residual text)");
+        }
     } else {
-        "(1) original source slide with exact pt coordinate ruler"
-    }];
-    if let Some(r) = &state.last_render_jpg {
-        attachments.push(r.clone());
-        legend.push("(2) rendered restyled DeckCraft PPTX slide with the same pt ruler");
-    }
-    if let Some(d) = &state.last_diff_jpg {
-        attachments.push(d.clone());
-        legend.push("(3) pixel-diff overlay highlighting mismatched regions in red");
-    }
-    if let Some(b) = &state.last_blank_jpg {
-        attachments.push(b.clone());
-        legend.push("(4) text-stripped anti-cheat render (must show zero residual text)");
+        attachments.push(prep.ref_ruler.clone());
+        legend.push(if prep.has_external_reference {
+            "(1) target design reference with exact pt coordinate ruler"
+        } else {
+            "(1) original source slide with exact pt coordinate ruler"
+        });
+        if let Some(r) = &state.last_render_jpg {
+            attachments.push(r.clone());
+            legend.push("(2) rendered restyled DeckCraft PPTX slide with the same pt ruler");
+        }
+        if let Some(d) = &state.last_diff_jpg {
+            attachments.push(d.clone());
+            legend.push("(3) pixel-diff overlay highlighting mismatched regions in red");
+        }
+        if let Some(b) = &state.last_blank_jpg {
+            attachments.push(b.clone());
+            legend.push("(4) text-stripped anti-cheat render (must show zero residual text)");
+        }
     }
     let [sw, sh] = prep.slide_size_pt;
     let mut prompt = format!(
@@ -1925,6 +2099,17 @@ pub fn finalize_restyle(
     )
     .unwrap_or(Value::Null);
 
+    let verification = pptx_bridge::run_pptx_tool(
+        workspace,
+        json!({
+            "action": "verify_restyle",
+            "source": source_pptx,
+            "output": deliverable
+        }),
+        Some(coordinator),
+    )
+    .unwrap_or(Value::Null);
+
     Ok(json!({
         "status": if unapproved_slides.is_empty() { "assembled" } else { "assembled_with_unapproved_slides" },
         "workflow": "pptx_restyle",
@@ -1940,10 +2125,296 @@ pub fn finalize_restyle(
         "native_shapes": res["native_shapes"],
         "vectorized_shapes": res["vectorized_shapes"],
         "vectorize_truncated_paths": res["vectorize_truncated_paths"],
+        "verification": verification,
         "font_summary": inspect["font_summary"],
         "harness_issues": all_harness_issues,
         "pages": audit_rows
     }))
+}
+
+fn extract_rust_source(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("empty Rust code reply");
+    }
+    for fence in ["```rust", "```rs", "```"] {
+        if let Some(start) = trimmed.find(fence) {
+            let after = &trimmed[start + fence.len()..];
+            let body = after
+                .strip_prefix('\n')
+                .or_else(|| after.strip_prefix("\r\n"))
+                .unwrap_or(after);
+            if let Some(end) = body.find("```") {
+                let code = body[..end].trim();
+                if !code.is_empty() {
+                    return Ok(code.to_string());
+                }
+            }
+        }
+    }
+    if trimmed.contains("fn main") {
+        return Ok(trimmed.to_string());
+    }
+    bail!("reply did not contain a Rust `fn main()` program")
+}
+
+fn validate_restyle_rust_source(code: &str) -> Result<()> {
+    if !code.contains("fn main") {
+        bail!("Rust restyle source must define `fn main()`");
+    }
+    for forbidden in [
+        "unsafe ",
+        "unsafe{",
+        "std::process",
+        "process::Command",
+        "std::net",
+        "std::fs::remove",
+        "include_bytes!",
+        "include_str!",
+    ] {
+        if code.contains(forbidden) {
+            bail!("disallowed Rust construct `{forbidden}` in restyle slide program");
+        }
+    }
+    Ok(())
+}
+
+fn compile_and_run_restyle_code(
+    workspace: &Path,
+    prep: &RestylePagePrep,
+    code_dir_rel: &str,
+) -> Result<Value> {
+    let code_dir = workspace.join(code_dir_rel);
+    let sdk_src = prep
+        .sdk_rel
+        .as_deref()
+        .map(|rel| workspace.join(rel))
+        .filter(|p| p.is_file())
+        .ok_or_else(|| eyre!("missing prepared restyle_sdk.rs"))?;
+    fs::copy(&sdk_src, code_dir.join("restyle_sdk.rs"))
+        .wrap_err("copy restyle_sdk.rs into code dir")?;
+
+    let rustc = std::env::var("OCTOS_RUSTC_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "rustc".to_string());
+    let bin_name = if cfg!(windows) {
+        "build_slide.exe"
+    } else {
+        "build_slide"
+    };
+    let compile_out = Command::new(&rustc)
+        .current_dir(&code_dir)
+        .args(["--edition", "2024", "build_slide.rs", "-o", bin_name])
+        .stdin(Stdio::null())
+        .output()
+        .wrap_err_with(|| format!("invoke `{rustc}` to compile build_slide.rs"))?;
+    if !compile_out.status.success() {
+        let stderr = String::from_utf8_lossy(&compile_out.stderr);
+        bail!("rustc compile failed:\n{stderr}");
+    }
+
+    let mut child = Command::new(code_dir.join(bin_name))
+        .current_dir(&code_dir)
+        .env("OCTOS_RESTYLE_SPEC_ONLY", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .wrap_err("spawn compiled build_slide")?;
+    let deadline = Instant::now() + RUST_EXEC_TIMEOUT;
+    loop {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "build_slide timed out after {}s",
+                RUST_EXEC_TIMEOUT.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let run_out = child.wait_with_output()?;
+    if !run_out.status.success() {
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        bail!("build_slide exited with error:\n{stderr}");
+    }
+    let spec_path = code_dir.join("slide_spec.json");
+    let bytes = fs::read(&spec_path)
+        .wrap_err("build_slide did not emit slide_spec.json; call emit_slide_spec(...) or build_and_audit(...)")?;
+    serde_json::from_slice(&bytes).wrap_err("parse slide_spec.json emitted by build_slide")
+}
+
+fn merge_engine_audits_into_qa(qa: &mut Value, engine_audit: &Value) {
+    let Some(obj) = qa.as_object_mut() else {
+        return;
+    };
+    obj.insert("engine_audits".into(), engine_audit.clone());
+    let Some(hard) = obj.get_mut("hard_issues").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if let Some(covers) = engine_audit
+        .get("opaque_artwork_covers")
+        .and_then(Value::as_array)
+    {
+        for item in covers {
+            hard.push(json!({
+                "code": "OPAQUE_ARTWORK_COVER",
+                "detail": item,
+                "fix": "Remove opaque fill (`fill(\"none\")`) or reposition shape so the pre-drawn blank-plate icon stays 100% visible."
+            }));
+        }
+    }
+    if let Some(overflows) = engine_audit.get("text_overflow").and_then(Value::as_array) {
+        for item in overflows {
+            hard.push(json!({
+                "code": "TEXT_OVERFLOW",
+                "detail": item,
+                "fix": "Widen/heighten the text box or reduce font size slightly so text fits cleanly without overflow or 1-2 char vertical wrapping."
+            }));
+        }
+    }
+    if let Some(hits) = engine_audit
+        .get("shape_hits_text")
+        .and_then(Value::as_array)
+    {
+        for item in hits {
+            hard.push(json!({
+                "code": "STROKE_HITS_TEXT",
+                "detail": item,
+                "fix": "Shorten or offset the connector/arc/rule so it stops outside the text box interior."
+            }));
+        }
+    }
+}
+
+fn build_restyle_code_prompt(
+    workspace: &Path,
+    prep: &RestylePagePrep,
+    state: &RestylePageState,
+    phase: &str,
+    shared_brief: &str,
+    min_score: u8,
+) -> (Vec<String>, String) {
+    let [sw, sh] = prep.slide_size_pt;
+    let mut attachments = Vec::new();
+    let legend = if phase == "build" {
+        attachments.push(prep.ref_ruler.clone());
+        if let Some(bg) = &prep.bg_preview {
+            attachments.push(bg.clone());
+            "Images: (1) target/source slide with exact point-coordinate ruler, (2) replacement blank background.".to_string()
+        } else {
+            "Image: (1) target/source slide with exact point-coordinate ruler.".to_string()
+        }
+    } else {
+        let mut parts = Vec::new();
+        if let Some(cmp) = &state.last_compare_jpg {
+            attachments.push(cmp.clone());
+            parts.push("(1) side-by-side comparison [TARGET DESIGN | YOUR PURE-RUST RENDER]");
+            attachments.push(prep.ref_ruler.clone());
+            parts.push("(2) target design with pt ruler");
+        } else {
+            attachments.push(prep.ref_ruler.clone());
+            parts.push("(1) target/source slide with pt ruler");
+            if let Some(r) = &state.last_render_jpg {
+                attachments.push(r.clone());
+                parts.push("(2) your restyled DeckCraft render with pt ruler");
+            }
+        }
+        if let Some(b) = &state.last_blank_jpg {
+            attachments.push(b.clone());
+            parts.push("(3) text-hidden anti-cheat render");
+        }
+        format!("Images: {}.", parts.join(", "))
+    };
+
+    let bg_arg = prep.background.as_deref().unwrap_or("#F5F2EE");
+    let mut prompt = if phase == "build" {
+        format!(
+            "Task: Write ONE complete Edition 2024 Rust program (`include!(\"restyle_sdk.rs\"); fn main() {{ ... }}`) to restyle slide {} (`{}`) of `{}` on pure-Rust DeckCraft (round 1/{MAX_BUILD_ROUNDS}, target judge score >= {min_score}).\n\
+            {legend}\n\
+            Slide size: `{sw} × {sh}` points. Pass `{bg_arg:?}` as the second argument to `emit_slide_spec({}, {bg_arg:?}, &shapes, &texts);`.\n\
+            {RESTYLE_CODE_SDK_SUMMARY}\n",
+            prep.slide_index, prep.page_id, prep.source_pptx, prep.slide_index
+        )
+    } else {
+        let next_round = (state.turn + 1).min(MAX_BUILD_ROUNDS);
+        format!(
+            "Task: Repair your Edition 2024 Rust program for slide {} (`{}`) based on independent judge feedback, side-by-side comparison, and pure-Rust audits (round {next_round}/{MAX_BUILD_ROUNDS}, target judge score >= {min_score} and zero hard issues).\n\
+            {legend}\n\
+            Slide size: `{sw} × {sh}` points. Output the COMPLETE updated `build_slide.rs` program (calling `emit_slide_spec({}, {bg_arg:?}, &shapes, &texts);`).\n\
+            {RESTYLE_CODE_SDK_SUMMARY}\n",
+            prep.slide_index, prep.page_id, prep.slide_index
+        )
+    };
+
+    if !shared_brief.trim().is_empty() {
+        prompt.push_str("\n[Restyle Brief]\n");
+        prompt.push_str(shared_brief.trim());
+        prompt.push('\n');
+    }
+    if !prep.blank_clusters.is_empty() {
+        prompt.push_str("\n[Blank-Plate Icon Clusters (NEVER cover with opaque fills or text)]\n");
+        prompt.push_str(&serde_json::to_string(&prep.blank_clusters).unwrap_or_default());
+        prompt.push('\n');
+    }
+
+    let compact: Vec<Value> = prep
+        .source_texts
+        .iter()
+        .map(|st| {
+            let mut m = Map::new();
+            m.insert("shape_index".into(), st["shape_index"].clone());
+            if !prep.has_external_reference {
+                m.insert("box_pt".into(), st["box_pt"].clone());
+            }
+            if let Some(sz) = st.get("size_pt").filter(|v| !v.is_null()) {
+                m.insert("sz".into(), sz.clone());
+            }
+            if st.get("bold").and_then(Value::as_bool) == Some(true) {
+                m.insert("b".into(), json!(true));
+            }
+            m.insert("text".into(), st["text"].clone());
+            Value::Object(m)
+        })
+        .collect();
+    prompt.push_str("\n[Source Manuscript Text Shapes (preserve EVERY shape_index)]\n");
+    prompt.push_str(&serde_json::to_string(&compact).unwrap_or_default());
+    prompt.push('\n');
+
+    if phase != "build" || state.last_code_path.is_some() {
+        if let Some(judge) = &state.last_judge {
+            prompt.push_str("\n[Independent Judge Verdict — address every defect]\n");
+            prompt.push_str(&serde_json::to_string(judge).unwrap_or_default());
+            prompt.push('\n');
+        }
+        if let Some(vdiff) = &state.last_visual_diff {
+            prompt.push_str("\n[Objective Visual Diff vs Target Reference]\n");
+            prompt.push_str(&serde_json::to_string(vdiff).unwrap_or_default());
+            prompt.push('\n');
+        }
+        if let Some(qa) = &state.last_qa {
+            prompt.push_str("\n[Pure-Rust Geometry & Audit Report]\n");
+            prompt.push_str(&serde_json::to_string(qa).unwrap_or_default());
+            prompt.push('\n');
+        }
+        if let Some(cp) = &state.last_code_path
+            && let Ok(code) = fs::read_to_string(workspace.join(cp))
+        {
+            prompt.push_str("\n[Current build_slide.rs]\n```rust\n");
+            prompt.push_str(&code);
+            prompt.push_str("\n```\n");
+        }
+    }
+    if let Some(err) = &state.last_error {
+        prompt.push_str("\n[Previous Compile / Runtime Error — fix completely]\n");
+        prompt.push_str(err);
+        prompt.push('\n');
+    }
+    (attachments, prompt)
 }
 
 fn estimate_text_pt_width(text: &str, size_pt: f64) -> f64 {
@@ -2128,6 +2599,8 @@ mod tests {
             ref_ruler: ".octos/restyle/x/S07/ref-ruler.jpg".into(),
             background: None,
             bg_preview: None,
+            blank_clusters: vec![],
+            sdk_rel: None,
             has_notes: true,
             source_texts: vec![
                 json!({"shape_index": 0, "box_pt": [20.0, 20.0, 400.0, 32.0], "text": "Title"}),
@@ -2327,5 +2800,34 @@ mod tests {
         assert_eq!(t0["para_sizes_pt"], json!([42.0, 76.0]));
         assert_eq!(t0["para_colors"], json!(["352F2D", "86534A"]));
         assert_eq!(t0["para_bolds"], json!([true, true]));
+    }
+
+    #[test]
+    fn extract_rust_source_validates_safety_and_merges_engine_audits() {
+        let fenced =
+            "Here is the slide:\n```rust\ninclude!(\"restyle_sdk.rs\");\nfn main() {}\n```\n";
+        let code = extract_rust_source(fenced).unwrap();
+        assert!(code.starts_with("include!(\"restyle_sdk.rs\");"));
+        validate_restyle_rust_source(&code).unwrap();
+        assert!(validate_restyle_rust_source("fn main() { unsafe {} }").is_err());
+        assert!(
+            validate_restyle_rust_source("fn main() { std::process::Command::new(\"sh\"); }")
+                .is_err()
+        );
+
+        let mut qa = json!({ "hard_issues": [], "warnings": [] });
+        merge_engine_audits_into_qa(
+            &mut qa,
+            &json!({
+                "opaque_artwork_covers": [["panel1", 0.08, [10.0, 20.0, 200.0, 150.0]]],
+                "text_overflow": [{"shape_index": 71, "kind": "overflow_h"}],
+                "shape_hits_text": [["arrow1", 12, 18.0]]
+            }),
+        );
+        let issues = qa["hard_issues"].as_array().unwrap();
+        assert_eq!(issues.len(), 3);
+        assert_eq!(issues[0]["code"], "OPAQUE_ARTWORK_COVER");
+        assert_eq!(issues[1]["code"], "TEXT_OVERFLOW");
+        assert_eq!(issues[2]["code"], "STROKE_HITS_TEXT");
     }
 }

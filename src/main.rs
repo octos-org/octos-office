@@ -56,6 +56,12 @@ enum Command {
     /// Run the DeckCraft headless MCP server over stdio
     #[command(name = "deckcraft-mcp")]
     DeckcraftMcp,
+    /// Emit the zero-dependency pure-Rust restyle SDK source file (`restyle_sdk.rs`)
+    #[command(name = "restyle-sdk")]
+    RestyleSdk {
+        #[arg(default_value = "restyle_sdk.rs")]
+        output: PathBuf,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,6 +141,16 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::DeckcraftMcp => pptx_bridge::run_deckcraft_mcp(&workspace),
+        Command::RestyleSdk { output } => {
+            if let Some(parent) = output.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&output, octos_pptx::restyle::RESTYLE_SDK_TEMPLATE)?;
+            println!("{}", output.display());
+            Ok(())
+        }
     }
 }
 
