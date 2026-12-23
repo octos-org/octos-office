@@ -1768,6 +1768,15 @@ fn merge_by_id(
                 continue;
             };
             let id = iobj.get("id").and_then(Value::as_str);
+            let wants_remove = iobj.get("remove").and_then(Value::as_bool) == Some(true)
+                || iobj.get("delete").and_then(Value::as_bool) == Some(true)
+                || iobj.get("deleted").and_then(Value::as_bool) == Some(true);
+            if wants_remove {
+                if let Some(id) = id {
+                    current.retain(|v| v.get("id").and_then(Value::as_str) != Some(id));
+                }
+                continue;
+            }
             if let Some(id) = id
                 && let Some(existing) = current
                     .iter_mut()
@@ -2347,13 +2356,19 @@ fn author_to_runtime_spec(
             ) else {
                 continue;
             };
-            if ![x, y, w, h].iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 {
+            let zero_w = w <= 0.5 && h >= 4.0;
+            let zero_h = h <= 0.5 && w >= 4.0;
+            if ![x, y, w, h].iter().all(|v| v.is_finite())
+                || w < 0.0
+                || h < 0.0
+                || ((w <= 0.0 || h <= 0.0) && !zero_w && !zero_h)
+            {
                 continue;
             }
-            x = x.clamp(0.0, (cw - 2.0).max(0.0));
-            y = y.clamp(0.0, (ch - 2.0).max(0.0));
-            w = w.min(cw - x).max(2.0);
-            h = h.min(ch - y).max(2.0);
+            x = x.clamp(0.0, (cw - 1.0).max(0.0));
+            y = y.clamp(0.0, (ch - 1.0).max(0.0));
+            w = w.min(cw - x).max(if zero_w { 1.0 } else { 2.0 });
+            h = h.min(ch - y).max(if zero_h { 1.0 } else { 2.0 });
 
             let base_id = sobj
                 .get("id")
@@ -2435,6 +2450,22 @@ fn author_to_runtime_spec(
             }
             if let Some(p) = shape_path_from_obj(sobj, x, y, w, h) {
                 item.insert("path".into(), json!(p));
+            } else if zero_h
+                && (item.contains_key("border_color")
+                    || matches!(preset, "line" | "straightConnector1"))
+            {
+                item.insert(
+                    "path".into(),
+                    json!(format!("M 0.0 0.5 L {:.1} 0.5", w.round())),
+                );
+            } else if zero_w
+                && (item.contains_key("border_color")
+                    || matches!(preset, "line" | "straightConnector1"))
+            {
+                item.insert(
+                    "path".into(),
+                    json!(format!("M 0.5 0.0 L 0.5 {:.1}", h.round())),
+                );
             }
             if let Some(cr) = sobj
                 .get("corner_radius_pt")
@@ -2762,9 +2793,10 @@ fn normalize_style(sobj: &Map<String, Value>) -> Value {
 }
 
 /// Extract an SVG-style custom geometry `path` from a shape object.
-/// Supports explicit string `"path": "M ... L ..."` as well as JSON polyline
-/// `"points": [[x, y], ...]` / `[{"x": ..., "y": ...}]` (with optional `"closed": true`),
-/// automatically converting absolute canvas points inside `box` into local `[0..w, 0..h]`.
+/// Supports explicit string `"path": "M ... L ..."` as well as JSON polyline arrays
+/// under either `"points"` or `"path"` (`[[x, y], ...]` / `[{"x": ..., "y": ...}]`,
+/// with optional `"closed": true`), automatically converting absolute canvas points
+/// inside `box` into local `[0..w, 0..h]`.
 pub(crate) fn shape_path_from_obj(
     sobj: &Map<String, Value>,
     box_x: f64,
@@ -2780,7 +2812,10 @@ pub(crate) fn shape_path_from_obj(
     {
         return Some(p.to_string());
     }
-    let arr = sobj.get("points").and_then(Value::as_array)?;
+    let arr = sobj
+        .get("points")
+        .and_then(Value::as_array)
+        .or_else(|| sobj.get("path").and_then(Value::as_array))?;
     let mut pts: Vec<[f64; 2]> = Vec::with_capacity(arr.len());
     for item in arr {
         if let Some(pair) = item.as_array().filter(|a| a.len() >= 2)
@@ -3145,7 +3180,37 @@ fn run_deterministic_qa(prep: &DirectPagePrep, spec: &Value, inspect: &Value) ->
     }
 
     // 3. Check text colliding with thin vertical accent bars OR connectors/arrows.
-    for s in &shapes {
+    let slide_area = (prep.canvas.width_px * prep.canvas.height_px).max(1.0);
+    let opaque_shields: Vec<(usize, i64, [f64; 4])> = shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, sh)| {
+            let filled = sh["color"]
+                .as_str()
+                .is_some_and(|c| !c.eq_ignore_ascii_case("none"));
+            let is_pill_or_card = matches!(
+                sh["preset"].as_str(),
+                Some("rect" | "roundRect" | "ellipse")
+            ) && sh.get("path").is_none();
+            if !filled || !is_pill_or_card {
+                return None;
+            }
+            let a = sh["box"].as_array().filter(|a| a.len() == 4)?;
+            let b = [
+                a[0].as_f64().unwrap_or(0.0),
+                a[1].as_f64().unwrap_or(0.0),
+                a[2].as_f64().unwrap_or(0.0),
+                a[3].as_f64().unwrap_or(0.0),
+            ];
+            if b[2] * b[3] >= slide_area * 0.25 {
+                return None;
+            }
+            let z = sh["z"].as_i64().unwrap_or(-10);
+            Some((idx, z, b))
+        })
+        .collect();
+
+    for (s_idx, s) in shapes.iter().enumerate() {
         let Some(a) = s["box"].as_array().filter(|a| a.len() == 4) else {
             continue;
         };
@@ -3186,11 +3251,26 @@ fn run_deterministic_qa(prep: &DirectPagePrep, spec: &Value, inspect: &Value) ->
                 )
                 && sb[2].min(sb[3]) <= 45.0);
         if is_connector {
+            let conn_z = s["z"].as_i64().unwrap_or(-10);
             let rot = s["rotation"].as_f64().unwrap_or(0.0);
             let path_segs = path_str
                 .map(|p| path_to_canvas_segments(p, sb, rot))
                 .filter(|segs| !segs.is_empty());
             for &(tid, tb) in &boxes {
+                let shielded_by_pill = opaque_shields.iter().any(|&(sh_idx, sh_z, sh_b)| {
+                    if sh_idx == s_idx || (sh_z, sh_idx) <= (conn_z, s_idx) {
+                        return false;
+                    }
+                    let ix = (sh_b[0] + sh_b[2]).min(tb[0] + tb[2]) - sh_b[0].max(tb[0]);
+                    let iy = (sh_b[1] + sh_b[3]).min(tb[1] + tb[3]) - sh_b[1].max(tb[1]);
+                    if ix <= 0.0 || iy <= 0.0 {
+                        return false;
+                    }
+                    (ix * iy) / (tb[2] * tb[3]).max(1.0) >= 0.85
+                });
+                if shielded_by_pill {
+                    continue;
+                }
                 let hits = if let Some(segs) = &path_segs {
                     let inset = 3.0f64.min(tb[2] * 0.25).min(tb[3] * 0.25);
                     let inner = [
@@ -3297,7 +3377,7 @@ fn run_deterministic_qa(prep: &DirectPagePrep, spec: &Value, inspect: &Value) ->
     // 4. Check OCR text coverage (compact normalized substring check).
     let norm = |s: &str| -> String {
         s.chars()
-            .filter(|c| !c.is_whitespace() && !matches!(c, '•' | '·' | '-' | '—'))
+            .filter(|c| !c.is_whitespace() && !matches!(c, '•' | '·' | '×' | '-' | '—' | '–'))
             .flat_map(char::to_lowercase)
             .collect()
     };
@@ -4676,5 +4756,78 @@ mod tests {
                 .contains("Noto Sans SC")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_array_zero_thickness_lines_inline_remove_and_z_pill_shield() {
+        // 1. Array under "path" key converts cleanly to SVG polyline.
+        let path_arr = json!({
+            "preset": "path",
+            "path": [[0, 225], [120, 133], [240, 53], [360, 3]]
+        });
+        assert_eq!(
+            shape_path_from_obj(path_arr.as_object().unwrap(), 190.0, 300.0, 360.0, 225.0)
+                .as_deref(),
+            Some("M 0.0 225.0 L 120.0 133.0 L 240.0 53.0 L 360.0 3.0")
+        );
+
+        // 2. merge_by_id honors {"id": "...", "remove": true} inside upsert_shapes.
+        let cur = vec![
+            json!({"id": "card_right", "preset": "rect"}),
+            json!({"id": "keep_me", "preset": "rect"}),
+        ];
+        let ups = vec![
+            json!({"id": "card_right", "remove": true}),
+            json!({"id": "added", "preset": "line"}),
+        ];
+        let merged = merge_by_id(cur, Some(&ups), &BTreeSet::new());
+        let ids: Vec<&str> = merged.iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, vec!["keep_me", "added"]);
+
+        // 3. Zero-thickness horizontal/vertical lines survive normalization with straight paths.
+        let prep = DirectPagePrep {
+            page_id: "P17".into(),
+            ref_path: "ref.png".into(),
+            ref_sha256: "abc".into(),
+            bg_path: "bg.png".into(),
+            bg_sha256: "def".into(),
+            is_raw_image: true,
+            canvas_color: Some("F8F6F1".into()),
+            canvas: CanvasSpec {
+                width_px: 1344.0,
+                height_px: 756.0,
+                width_in: 13.3333,
+                height_in: 7.5,
+            },
+            ref_ruler: "ref-ruler.jpg".into(),
+            bg_preview: None,
+            ocr_lines: vec![],
+            inputs_excerpt: Value::Null,
+        };
+        let mut author = json!({
+            "texts": [{ "id": "t1", "text": "$300bn", "box": [616, 296, 114, 22], "size_pt": 12 }],
+            "shapes": [
+                { "id": "grid_400", "preset": "line", "box": [120, 295, 485, 0], "color": "none", "border_color": "E1DDD5", "border_pt": 0.8 },
+                { "id": "divider_v", "preset": "line", "box": [830, 205, 0, 490], "color": "none", "border_color": "C8C3BA", "border_pt": 1.2 },
+                { "id": "conn", "preset": "roundRect", "box": [365, 295, 615, 25], "color": "none", "border_color": "7A4B46", "border_pt": 2.0, "path": "M 0 20 C 180 20 430 5 615 5", "z": 1 },
+                { "id": "pill", "preset": "roundRect", "box": [606, 288, 142, 36], "color": "F8F5EF", "border_color": "C8C3BA", "border_pt": 1.0, "z": 3 }
+            ]
+        });
+        let spec = author_to_runtime_spec(Path::new("/tmp"), &prep, "p17", &mut author).unwrap();
+        let shapes = spec["pages"][0]["native_shapes"].as_array().unwrap();
+        let grid = shapes.iter().find(|s| s["id"] == "grid_400").unwrap();
+        assert_eq!(grid["box"], json!([120.0, 295.0, 485.0, 1.0]));
+        assert_eq!(grid["path"], "M 0.0 0.5 L 485.0 0.5");
+        let div = shapes.iter().find(|s| s["id"] == "divider_v").unwrap();
+        assert_eq!(div["box"], json!([830.0, 205.0, 1.0, 490.0]));
+        assert_eq!(div["path"], "M 0.5 0.0 L 0.5 490.0");
+
+        // 4. Opaque pill at z=3 shields label t1 from connector at z=1.
+        let qa = run_deterministic_qa(&prep, &spec, &Value::Null);
+        let hards = qa["hard_issues"].as_array().unwrap();
+        assert!(
+            !hards.iter().any(|i| i["code"] == "CONNECTOR_HITS_TEXT"),
+            "opaque pill above connector must shield enclosed text: {qa}"
+        );
     }
 }
