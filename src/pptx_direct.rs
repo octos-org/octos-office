@@ -857,6 +857,7 @@ fn escalate_repair_effort(base: &str, build_rounds_done: u32) -> &'static str {
 
 fn judge_effort_for(base: &str) -> &'static str {
     match base {
+        "off" => "off",
         "medium" => "medium",
         "high" | "max" => "high",
         _ => "low",
@@ -3272,18 +3273,21 @@ fn run_deterministic_qa(prep: &DirectPagePrep, spec: &Value, inspect: &Value) ->
                     continue;
                 }
                 let hits = if let Some(segs) = &path_segs {
-                    let inset = 3.0f64.min(tb[2] * 0.25).min(tb[3] * 0.25);
+                    // Test the central glyph core rather than outer font-padding/descender margins
+                    // so data labels perched just above a chart trendline or baseline do not false-positive.
+                    let inset_x = 4.0f64.min(tb[2] * 0.15);
+                    let inset_y = 6.0f64.min(tb[3] * 0.26);
                     let inner = [
-                        tb[0] + inset,
-                        tb[1] + inset,
-                        (tb[2] - 2.0 * inset).max(1.0),
-                        (tb[3] - 2.0 * inset).max(1.0),
+                        tb[0] + inset_x,
+                        tb[1] + inset_y,
+                        (tb[2] - 2.0 * inset_x).max(1.0),
+                        (tb[3] - 2.0 * inset_y).max(1.0),
                     ];
                     let inside_len: f64 = segs
                         .iter()
                         .map(|&(p0, p1)| segment_rect_clipped_len(p0, p1, inner))
                         .sum();
-                    inside_len > 6.0
+                    inside_len > 14.0
                 } else {
                     let ix = (sb[0] + sb[2]).min(tb[0] + tb[2] - 4.0) - sb[0].max(tb[0] + 4.0);
                     let iy = (sb[1] + sb[3]).min(tb[1] + tb[3] - 4.0) - sb[1].max(tb[1] + 4.0);
@@ -4574,8 +4578,10 @@ mod tests {
         assert_eq!(escalate_repair_effort("low", 0), "low");
         assert_eq!(escalate_repair_effort("low", 1), "medium");
         assert_eq!(escalate_repair_effort("medium", 1), "high");
-        assert_eq!(judge_effort_for("off"), "low");
+        assert_eq!(judge_effort_for("off"), "off");
+        assert_eq!(judge_effort_for("low"), "low");
         assert_eq!(judge_effort_for("medium"), "medium");
+        assert_eq!(judge_effort_for("high"), "high");
     }
 
     #[test]
@@ -4647,6 +4653,8 @@ mod tests {
                 "texts": [
                     // Cleanly sits inside bull_line's AABB [188..548, 314..506] below the diagonal.
                     { "id": "t_clean_below", "text": "$15B Base", "style": "s", "box": [360.0, 445.0, 95.0, 22.0] },
+                    // Data label perched right above the trendline (only bottom-right padding grazes the line).
+                    { "id": "t_perched_above", "text": "$319.43", "style": "s", "box": [392.0, 331.0, 76.0, 26.0] },
                     // Actually crossed by bull_line segment (308,433) -> (428,361).
                     { "id": "t_crossed", "text": "$30B Bull", "style": "s", "box": [335.0, 385.0, 95.0, 22.0] },
                     // Cleanly nestled under cubic Bezier arch spanning [700..940, 200..320].
@@ -4703,6 +4711,10 @@ mod tests {
         assert!(
             !connector_hits.contains(&("bull_line", "t_clean_below")),
             "clean label inside empty diagonal AABB must not be flagged: {connector_hits:?}"
+        );
+        assert!(
+            !connector_hits.contains(&("bull_line", "t_perched_above")),
+            "data label perched cleanly above trendline must not false-positive: {connector_hits:?}"
         );
         assert!(
             connector_hits.contains(&("arch_arrow", "t_hits_arch")),
