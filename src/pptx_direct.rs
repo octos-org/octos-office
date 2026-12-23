@@ -2357,6 +2357,35 @@ fn author_to_runtime_spec(
             ) else {
                 continue;
             };
+            let preset = sobj
+                .get("preset")
+                .and_then(Value::as_str)
+                .map(normalize_shape_preset)
+                .unwrap_or("roundRect");
+            let mut neg_line_path: Option<String> = None;
+            if matches!(preset, "line" | "straightConnector1")
+                && [x, y, w, h].iter().all(|v| v.is_finite())
+                && (w < 0.0 || h < 0.0)
+                && (w.abs() >= 1.0 || h.abs() >= 1.0)
+            {
+                let (x0, y0) = (x, y);
+                let (x1, y1) = (x + w, y + h);
+                let bx = x0.min(x1);
+                let by = y0.min(y1);
+                let bw = (x1 - x0).abs();
+                let bh = (y1 - y0).abs();
+                neg_line_path = Some(format!(
+                    "M {:.1} {:.1} L {:.1} {:.1}",
+                    x0 - bx,
+                    y0 - by,
+                    x1 - bx,
+                    y1 - by
+                ));
+                x = bx;
+                y = by;
+                w = bw;
+                h = bh;
+            }
             let zero_w = w <= 0.5 && h >= 4.0;
             let zero_h = h <= 0.5 && w >= 4.0;
             if ![x, y, w, h].iter().all(|v| v.is_finite())
@@ -2385,24 +2414,60 @@ fn author_to_runtime_spec(
                 sfx += 1;
             }
 
-            let raw_color = sobj
-                .get("color")
-                .or_else(|| sobj.get("fill"))
-                .and_then(Value::as_str)
-                .unwrap_or("none");
-            let color = if matches!(
-                raw_color.trim().to_ascii_lowercase().as_str(),
-                "" | "none" | "transparent"
-            ) {
+            let is_none_str = |s: &str| {
+                matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "" | "none" | "transparent"
+                )
+            };
+            let explicit_fill = sobj.get("fill").and_then(Value::as_str);
+            let explicit_color = sobj.get("color").and_then(Value::as_str);
+            let explicit_fill_none = explicit_fill.is_some_and(is_none_str);
+            let explicit_fill_hex = explicit_fill.filter(|s| !is_none_str(s));
+            let raw_color = if explicit_fill_none {
+                "none"
+            } else {
+                explicit_fill_hex.or(explicit_color).unwrap_or("none")
+            };
+            let mut color = if is_none_str(raw_color) {
                 "none".to_string()
             } else {
                 normalize_hex_color(raw_color)
             };
-            let preset = sobj
-                .get("preset")
+            let mut border_color = sobj
+                .get("border_color")
+                .or_else(|| sobj.get("stroke"))
                 .and_then(Value::as_str)
-                .map(normalize_shape_preset)
-                .unwrap_or("roundRect");
+                .filter(|s| !is_none_str(s))
+                .map(normalize_hex_color);
+            let resolved_path = shape_path_from_obj(sobj, x, y, w, h)
+                .or(neg_line_path)
+                .or_else(|| {
+                    let wants_line =
+                        border_color.is_some() || matches!(preset, "line" | "straightConnector1");
+                    if zero_h && wants_line {
+                        Some(format!("M 0.0 0.5 L {:.1} 0.5", w.round()))
+                    } else if zero_w && wants_line {
+                        Some(format!("M 0.5 0.0 L 0.5 {:.1}", h.round()))
+                    } else {
+                        None
+                    }
+                });
+            let is_open_path = resolved_path
+                .as_deref()
+                .is_some_and(|p| !p.trim_end().ends_with(['Z', 'z']));
+            let is_stroke_only_shape = matches!(
+                preset,
+                "line" | "straightConnector1" | "bentConnector3" | "curvedConnector3"
+            ) || (is_open_path && explicit_fill_hex.is_none());
+            if is_stroke_only_shape || explicit_fill_none {
+                if border_color.is_none()
+                    && let Some(c) = explicit_color.filter(|s| !is_none_str(s))
+                {
+                    border_color = Some(normalize_hex_color(c));
+                }
+                color = "none".to_string();
+            }
 
             let mut item = Map::new();
             item.insert("id".into(), json!(id));
@@ -2412,16 +2477,8 @@ fn author_to_runtime_spec(
                 json!([x.round(), y.round(), w.round(), h.round()]),
             );
             item.insert("color".into(), json!(color));
-            if let Some(bc) = sobj
-                .get("border_color")
-                .or_else(|| sobj.get("stroke"))
-                .and_then(Value::as_str)
-                .filter(|s| {
-                    let l = s.trim().to_ascii_lowercase();
-                    !l.is_empty() && l != "none" && l != "transparent"
-                })
-            {
-                item.insert("border_color".into(), json!(normalize_hex_color(bc)));
+            if let Some(bc) = border_color {
+                item.insert("border_color".into(), json!(bc));
                 let bpt = sobj
                     .get("border_pt")
                     .or_else(|| sobj.get("stroke_pt"))
@@ -2449,24 +2506,8 @@ fn author_to_runtime_spec(
                     item.insert(ek.into(), json!(ev));
                 }
             }
-            if let Some(p) = shape_path_from_obj(sobj, x, y, w, h) {
+            if let Some(p) = resolved_path {
                 item.insert("path".into(), json!(p));
-            } else if zero_h
-                && (item.contains_key("border_color")
-                    || matches!(preset, "line" | "straightConnector1"))
-            {
-                item.insert(
-                    "path".into(),
-                    json!(format!("M 0.0 0.5 L {:.1} 0.5", w.round())),
-                );
-            } else if zero_w
-                && (item.contains_key("border_color")
-                    || matches!(preset, "line" | "straightConnector1"))
-            {
-                item.insert(
-                    "path".into(),
-                    json!(format!("M 0.5 0.0 L 0.5 {:.1}", h.round())),
-                );
             }
             if let Some(cr) = sobj
                 .get("corner_radius_pt")
@@ -2813,10 +2854,24 @@ pub(crate) fn shape_path_from_obj(
     {
         return Some(p.to_string());
     }
+    let path_obj = sobj.get("path").and_then(Value::as_object);
+    if let Some(p) = path_obj
+        .and_then(|o| o.get("d").or_else(|| o.get("path")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(p.to_string());
+    }
     let arr = sobj
         .get("points")
         .and_then(Value::as_array)
-        .or_else(|| sobj.get("path").and_then(Value::as_array))?;
+        .or_else(|| sobj.get("path").and_then(Value::as_array))
+        .or_else(|| {
+            path_obj
+                .and_then(|o| o.get("points"))
+                .and_then(Value::as_array)
+        })?;
     let mut pts: Vec<[f64; 2]> = Vec::with_capacity(arr.len());
     for item in arr {
         if let Some(pair) = item.as_array().filter(|a| a.len() >= 2)
@@ -2859,7 +2914,12 @@ pub(crate) fn shape_path_from_obj(
             out.push_str(&format!(" L {lx:.1} {ly:.1}"));
         }
     }
-    if sobj.get("closed").and_then(Value::as_bool) == Some(true) {
+    let is_closed = sobj.get("closed").and_then(Value::as_bool).or_else(|| {
+        path_obj
+            .and_then(|o| o.get("closed"))
+            .and_then(Value::as_bool)
+    }) == Some(true);
+    if is_closed {
         out.push_str(" Z");
     }
     Some(out)
@@ -4841,5 +4901,29 @@ mod tests {
             !hards.iter().any(|i| i["code"] == "CONNECTOR_HITS_TEXT"),
             "opaque pill above connector must shield enclosed text: {qa}"
         );
+
+        // 5. Negative-height upward line, color-only line, fill="none" priority, and path object.
+        let mut line_author = json!({
+            "texts": [{ "id": "t1", "text": "P17", "box": [20, 20, 40, 20], "size_pt": 12 }],
+            "shapes": [
+                { "id": "up_line", "preset": "line", "box": [188, 518, 352, -202], "color": "345A60", "border_pt": 3.2 },
+                { "id": "curve_obj", "preset": "path", "box": [188, 316, 352, 202], "color": "345A60", "border_color": "345A60", "fill": "none", "path": { "closed": false, "points": [{"x": 0, "y": 202}, {"x": 352, "y": 0}] } },
+                { "id": "fan", "preset": "path", "box": [188, 316, 352, 202], "color": "E8EFEF", "path": "M 0 202 L 352 0 L 352 202 Z" }
+            ]
+        });
+        let line_spec =
+            author_to_runtime_spec(Path::new("/tmp"), &prep, "p17", &mut line_author).unwrap();
+        let lshapes = line_spec["pages"][0]["native_shapes"].as_array().unwrap();
+        let up = lshapes.iter().find(|s| s["id"] == "up_line").unwrap();
+        assert_eq!(up["box"], json!([188.0, 316.0, 352.0, 202.0]));
+        assert_eq!(up["path"], "M 0.0 202.0 L 352.0 0.0");
+        assert_eq!(up["color"], "none");
+        assert_eq!(up["border_color"], "345A60");
+        let cobj = lshapes.iter().find(|s| s["id"] == "curve_obj").unwrap();
+        assert_eq!(cobj["path"], "M 0.0 202.0 L 352.0 0.0");
+        assert_eq!(cobj["color"], "none");
+        assert_eq!(cobj["border_color"], "345A60");
+        let fan = lshapes.iter().find(|s| s["id"] == "fan").unwrap();
+        assert_eq!(fan["color"], "E8EFEF");
     }
 }
