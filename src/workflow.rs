@@ -134,6 +134,10 @@ struct RestylePrepareInput {
     pages: Vec<pptx_restyle::RestylePageInput>,
     #[serde(default)]
     instructions: String,
+    /// Restyle authoring mode: `"code"` (default, pure-Rust Edition 2024 code generation via
+    /// `restyle_sdk.rs` + `rustc` + strict pure-Rust audits) or `"json"` (legacy JSON delta patch).
+    #[serde(default)]
+    mode: Option<String>,
     #[serde(default)]
     effort: Option<String>,
     #[serde(default)]
@@ -914,8 +918,19 @@ fn restyle_prepare(workspace: &Path, args: &Value) -> Result<Value> {
         .filter(|t| t.is_finite() && (0.0..=2.0).contains(t))
         .unwrap_or_else(default_temperature);
 
-    let page_ids =
-        pptx_restyle::prepare_restyle(&canon_root, short, &coordinator, &req.source, &req.pages)?;
+    let mode = match req.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some(pptx_restyle::MODE_CODE) => pptx_restyle::MODE_CODE.to_string(),
+        Some(pptx_restyle::MODE_JSON) => pptx_restyle::MODE_JSON.to_string(),
+        Some(other) => bail!("unsupported pptx_restyle mode `{other}`; supported: code, json"),
+    };
+    let page_ids = pptx_restyle::prepare_restyle(
+        &canon_root,
+        short,
+        &coordinator,
+        &req.source,
+        &req.pages,
+        &mode,
+    )?;
 
     let meta = WorkflowMeta {
         workflow: "pptx_restyle".into(),
@@ -927,7 +942,7 @@ fn restyle_prepare(workspace: &Path, args: &Value) -> Result<Value> {
         tool_prefix,
         pages: page_ids.clone(),
         final_reviewer: String::new(),
-        mode: MODE_DIRECT.into(),
+        mode: mode.clone(),
         effort,
         temperature,
         instructions: req.instructions,
@@ -946,6 +961,7 @@ fn restyle_prepare(workspace: &Path, args: &Value) -> Result<Value> {
         "workflow_id": run,
         "status": "ready",
         "workflow": "pptx_restyle",
+        "mode": mode,
         "source": req.source,
         "deliverable": req.deliverable,
         "items": page_ids,
@@ -959,11 +975,17 @@ fn restyle_next(workspace: &Path, args: &Value) -> Result<Value> {
     let coordinator = resolve_coordinator(args).unwrap_or_else(|_| meta.coordinator.clone());
     let short_id = &meta.workflow_id[..meta.workflow_id.len().min(16)];
     let (limit, exclude_items) = parse_next_batch_filters(args);
+    let mode = if meta.mode == pptx_restyle::MODE_CODE {
+        pptx_restyle::MODE_CODE
+    } else {
+        pptx_restyle::MODE_JSON
+    };
     pptx_restyle::step_restyle(
         workspace,
         short_id,
         &coordinator,
         &meta.pages,
+        mode,
         &meta.instructions,
         &meta.effort,
         meta.temperature,
@@ -1531,18 +1553,20 @@ mod tests {
             serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap()
         };
 
-        // 1. Prepare pptx_restyle
+        // 1. Prepare pptx_restyle in explicit legacy json mode
         let prep = call_driver(json!({
             "op": "prepare",
             "workflow": "pptx_restyle",
             "coordinator": "session:test-coord",
             "input": {
+                "mode": "json",
                 "source": "source.pptx",
                 "deliverable": "out/restyled.pptx",
                 "instructions": "Restyle into warm KDN theme with gold header card."
             }
         }));
         assert_eq!(prep["workflow"], "pptx_restyle");
+        assert_eq!(prep["mode"], "json");
         let wf_id = prep["workflow_id"].as_str().unwrap().to_string();
 
         // 2. Turn 1: build job
@@ -1616,9 +1640,138 @@ mod tests {
         assert_eq!(fin["harness_issues"].as_array().unwrap().len(), 1);
         assert_eq!(fin["preserved_text_boxes"], 1);
         assert_eq!(fin["preserved_notes_slides"], 1);
+        assert_eq!(fin["verification"]["status"], "verified");
         assert!(dir.join("out/restyled.pptx").is_file());
         assert!(dir.join("out/restyled-blank.pptx").is_file());
         assert!(dir.join("out/restyled-rendered/slide-001.png").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pptx_workflow_driver_restyle_default_code_mode_compiles_rust_audits_and_verifies() {
+        let dir = std::env::temp_dir().join(format!(
+            "octos-office-wf-restyle-code-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        RgbImage::from_pixel(640, 360, Rgb([250, 250, 250]))
+            .save(dir.join("bg.png"))
+            .unwrap();
+        let src_spec = json!({
+            "schema_version": 1,
+            "canvas": { "width_px": 640, "height_px": 360, "width_in": 10, "height_in": 5.625 },
+            "styles": { "h1": { "font": "Noto Sans SC", "size_pt": 24, "color": "111111", "bold": true } },
+            "pages": [{
+                "id": "S01",
+                "background": "bg.png",
+                "copy": { "t1": "Code-Driven Pure Rust Headline" },
+                "notes": "Speaker notes survive pure-Rust code-driven restyle!",
+                "texts": [{ "id": "t1", "text": "Code-Driven Pure Rust Headline", "style": "h1", "box": [40, 40, 460, 60] }]
+            }]
+        });
+        std::fs::write(
+            dir.join("src-spec.json"),
+            serde_json::to_vec(&src_spec).unwrap(),
+        )
+        .unwrap();
+        let built = crate::pptx_bridge::run_pptx_tool(
+            &dir,
+            json!({ "action": "build", "spec": "src-spec.json", "output": "src-build" }),
+            Some("session:test-coord"),
+        )
+        .unwrap();
+        assert_ne!(built["tool_success"], false);
+        std::fs::copy(dir.join("src-build/editable.pptx"), dir.join("source.pptx")).unwrap();
+
+        let call_driver = |payload: Value| -> Value {
+            let res = call_workflow_driver(&dir, payload);
+            assert_eq!(res["isError"], false, "driver error: {res}");
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        // 1. Default mode for pptx_restyle is now pure-Rust `code` mode.
+        let prep = call_driver(json!({
+            "op": "prepare",
+            "workflow": "pptx_restyle",
+            "coordinator": "session:test-coord",
+            "input": {
+                "source": "source.pptx",
+                "deliverable": "out/restyled-code.pptx",
+                "instructions": "Clean warm Morandi theme."
+            }
+        }));
+        assert_eq!(prep["workflow"], "pptx_restyle");
+        assert_eq!(prep["mode"], "code");
+        let wf_id = prep["workflow_id"].as_str().unwrap().to_string();
+
+        // 2. Build turn emits a pure-Rust code prompt referencing `restyle_sdk.rs`.
+        let n1 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_restyle",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        let j1 = &n1["jobs"][0];
+        assert_eq!(j1["phase"], "build");
+        assert!(j1["prompt"].as_str().unwrap().contains("restyle_sdk.rs"));
+        let out1 = j1["output_path"].as_str().unwrap();
+
+        // Feed real Edition 2024 Rust code using `restyle_sdk.rs`.
+        let rust_reply = r##"```rust
+include!("restyle_sdk.rs");
+
+fn main() {
+    let shapes = vec![
+        rect("accent", 24.0, 32.0, 8.0, 56.0).fill(CLAY).z(-5),
+        hline(2, 24.0, 680.0, 102.0, RULE, 0.75),
+    ];
+    let texts = vec![
+        txt(1, 44.0, 32.0, 620.0, 56.0).size(26.0).color(INK).bold(true),
+    ];
+    emit_slide_spec(1, "#F5F2EE", &shapes, &texts);
+}
+```"##;
+        std::fs::write(dir.join(out1), rust_reply).unwrap();
+
+        // 3. Driver compiles & runs the Rust code via `rustc`, renders, audits, and routes to Judge.
+        let n2 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_restyle",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        assert_eq!(n2["done"], false);
+        assert_eq!(n2["jobs"][0]["role"], "judge", "expected judge turn: {n2}");
+        let out2 = n2["jobs"][0]["output_path"].as_str().unwrap();
+        std::fs::write(dir.join(out2), r#"{"pass":true,"score":97,"defects":[]}"#).unwrap();
+
+        let n3 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_restyle",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        assert_eq!(n3["done"], true);
+
+        // 4. Finalize verifies verbatim text + notes via pure-Rust `verify_restyle`.
+        let fin = call_driver(json!({
+            "op": "finalize",
+            "workflow": "pptx_restyle",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        assert_eq!(fin["status"], "assembled");
+        assert_eq!(fin["approved_slides"], 1);
+        assert_eq!(fin["preserved_text_boxes"], 1);
+        assert_eq!(fin["preserved_notes_slides"], 1);
+        assert_eq!(fin["native_shapes"], 2);
+        assert_eq!(fin["verification"]["status"], "verified");
+        assert_eq!(fin["verification"]["matched_text_slides"], 1);
+        assert_eq!(fin["verification"]["matched_notes_slides"], 1);
+        assert!(dir.join("out/restyled-code.pptx").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

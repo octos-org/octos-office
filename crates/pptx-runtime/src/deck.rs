@@ -663,7 +663,18 @@ pub fn render_to_pages(
     w: u32,
     page_numbers: Option<&[usize]>,
 ) -> Result<Value> {
-    render_bound_pages(ctx, doc, ctx.binding(source)?, out, w, page_numbers)
+    render_bound_pages(ctx, doc, ctx.binding(source)?, out, w, page_numbers, false)
+}
+
+pub fn render_to_pages_overwrite(
+    ctx: &Context,
+    doc: &Presentation,
+    source: &Path,
+    out: &Path,
+    w: u32,
+    page_numbers: Option<&[usize]>,
+) -> Result<Value> {
+    render_bound_pages(ctx, doc, ctx.binding(source)?, out, w, page_numbers, true)
 }
 
 fn render_bound_pages(
@@ -673,6 +684,7 @@ fn render_bound_pages(
     out: &Path,
     w: u32,
     page_numbers: Option<&[usize]>,
+    overwrite: bool,
 ) -> Result<Value> {
     if std::env::var("OCTOS_PPTX_REQUIRE_CLEAN_RENDER").as_deref() == Ok("1") {
         let probe = crate::renderer_probe::check(ctx, &json!({}))?;
@@ -715,7 +727,10 @@ fn render_bound_pages(
             i + 1
         );
         let png = ctx.path(out.join(format!("slide-{:03}.png", i + 1)))?;
-        let mut row = if png.exists() {
+        let mut row = if overwrite {
+            ctx.replace_bytes(&png, &bytes)?;
+            ctx.binding(png)?
+        } else if png.exists() {
             // An interrupted render may have published a prefix without a receipt.
             // Only adopt those files after reproducing their exact bytes.
             let found = ctx.binding(png)?;
@@ -735,7 +750,11 @@ fn render_bound_pages(
     }
     ctx.verify(&input)?;
     let result = json!({"input":input,"engine_revision":crate::ENGINE_REV,"requested_width":w,"pages":pages,"fonts":deckcraft_engine::fonts::inspect_fonts(doc),"quality_approved":false});
-    ctx.write_json(out.join("render.json"), &result)?;
+    if overwrite {
+        ctx.replace_json(out.join("render.json"), &result)?;
+    } else {
+        ctx.write_json(out.join("render.json"), &result)?;
+    }
     Ok(result)
 }
 pub(crate) fn lock_render(ctx: &Context, out: &Path) -> Result<crate::fs::WorkspaceLock> {
@@ -776,7 +795,7 @@ pub fn render(ctx: &Context, r: &Value) -> Result<Value> {
     }
     let receipt = ctx.path(out.join("render.json"))?;
     if !receipt.exists() {
-        return render_bound_pages(ctx, &doc, input, &out, w, page_numbers.as_deref());
+        return render_bound_pages(ctx, &doc, input, &out, w, page_numbers.as_deref(), false);
     }
     let result = ctx.json(receipt)?;
     ensure!(
