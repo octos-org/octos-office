@@ -871,12 +871,7 @@ fn normalize_slide_spec(workspace: &Path, prep: &RestylePagePrep, author: &Value
                     item.insert(ek.into(), json!(ev));
                 }
             }
-            if let Some(p) = sobj
-                .get("path")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(p) = pptx_direct::shape_path_from_obj(sobj, x, y, w, h) {
                 item.insert("path".into(), json!(p));
             }
             if let Some(cr) = sobj
