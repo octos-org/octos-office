@@ -2376,12 +2376,7 @@ fn author_to_runtime_spec(
                     item.insert(ek.into(), json!(ev));
                 }
             }
-            if let Some(p) = sobj
-                .get("path")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(p) = shape_path_from_obj(sobj, x, y, w, h) {
                 item.insert("path".into(), json!(p));
             }
             if let Some(cr) = sobj
@@ -2707,6 +2702,74 @@ fn normalize_style(sobj: &Map<String, Value>) -> Value {
         "margins_px": [0, 0, 0, 0],
         "line_spacing": line_spacing
     })
+}
+
+/// Extract an SVG-style custom geometry `path` from a shape object.
+/// Supports explicit string `"path": "M ... L ..."` as well as JSON polyline
+/// `"points": [[x, y], ...]` / `[{"x": ..., "y": ...}]` (with optional `"closed": true`),
+/// automatically converting absolute canvas points inside `box` into local `[0..w, 0..h]`.
+pub(crate) fn shape_path_from_obj(
+    sobj: &Map<String, Value>,
+    box_x: f64,
+    box_y: f64,
+    box_w: f64,
+    box_h: f64,
+) -> Option<String> {
+    if let Some(p) = sobj
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(p.to_string());
+    }
+    let arr = sobj.get("points").and_then(Value::as_array)?;
+    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(pair) = item.as_array().filter(|a| a.len() >= 2)
+            && let (Some(px), Some(py)) = (pair[0].as_f64(), pair[1].as_f64())
+            && px.is_finite()
+            && py.is_finite()
+        {
+            pts.push([px, py]);
+        } else if let Some(obj) = item.as_object()
+            && let (Some(px), Some(py)) = (
+                obj.get("x").and_then(Value::as_f64),
+                obj.get("y").and_then(Value::as_f64),
+            )
+            && px.is_finite()
+            && py.is_finite()
+        {
+            pts.push([px, py]);
+        }
+    }
+    if pts.len() < 2 {
+        return None;
+    }
+    let looks_absolute = (box_x > 12.0 || box_y > 12.0)
+        && pts.iter().all(|&[px, py]| {
+            px >= box_x - 2.0
+                && px <= box_x + box_w + 2.0
+                && py >= box_y - 2.0
+                && py <= box_y + box_h + 2.0
+        })
+        && pts
+            .iter()
+            .any(|&[px, py]| px > box_w + 2.0 || py > box_h + 2.0);
+    let mut out = String::new();
+    for (idx, &[px, py]) in pts.iter().enumerate() {
+        let lx = if looks_absolute { px - box_x } else { px };
+        let ly = if looks_absolute { py - box_y } else { py };
+        if idx == 0 {
+            out.push_str(&format!("M {lx:.1} {ly:.1}"));
+        } else {
+            out.push_str(&format!(" L {lx:.1} {ly:.1}"));
+        }
+    }
+    if sobj.get("closed").and_then(Value::as_bool) == Some(true) {
+        out.push_str(" Z");
+    }
+    Some(out)
 }
 
 pub(crate) fn expand_repeated_shapes(raw_shapes: &[Value]) -> Vec<Value> {
@@ -3948,6 +4011,34 @@ mod tests {
         assert_eq!(escalate_repair_effort("medium", 1), "high");
         assert_eq!(judge_effort_for("off"), "low");
         assert_eq!(judge_effort_for("medium"), "medium");
+    }
+
+    #[test]
+    fn shape_path_from_obj_converts_local_and_absolute_points_arrays() {
+        let local = json!({
+            "preset": "path",
+            "points": [[0, 192], [120, 119], [240, 47], [360, 0]],
+            "closed": false
+        });
+        assert_eq!(
+            shape_path_from_obj(local.as_object().unwrap(), 188.0, 314.0, 360.0, 192.0).as_deref(),
+            Some("M 0.0 192.0 L 120.0 119.0 L 240.0 47.0 L 360.0 0.0")
+        );
+
+        let abs = json!({
+            "points": [{"x": 188, "y": 506}, {"x": 308, "y": 433}, {"x": 548, "y": 314}],
+            "closed": true
+        });
+        assert_eq!(
+            shape_path_from_obj(abs.as_object().unwrap(), 188.0, 314.0, 360.0, 192.0).as_deref(),
+            Some("M 0.0 192.0 L 120.0 119.0 L 360.0 0.0 Z")
+        );
+
+        let explicit = json!({ "path": "M 0 0 L 10 10", "points": [[0, 0], [5, 5]] });
+        assert_eq!(
+            shape_path_from_obj(explicit.as_object().unwrap(), 0.0, 0.0, 10.0, 10.0).as_deref(),
+            Some("M 0 0 L 10 10")
+        );
     }
 
     #[test]
