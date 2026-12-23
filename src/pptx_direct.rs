@@ -48,7 +48,8 @@ You are a presentation engineer reconstructing a 16:9 slide into genuinely edita
 Goal: faithfully match the reference slide's layout, chart geometry and proportions, typography, color contrast, and illustrations while keeping every text element, chart mark, card, and divider natively editable.\n\
 Pacing: round coordinates to the nearest 5px and keep internal planning concise (do not agonize over 1px decimals or re-verify every unchanged box) so the complete JSON response finishes well inside the token budget. Output only one valid JSON object with no markdown fences.\n\
 Available primitives: inline multi-color text `runs`, rotated labels, DrawingML shapes (`rect`, `roundRect`, `ellipse`, arrows, `line`, custom Bézier `path`), `z`-order, compact `repeat` arrays for dot/rating matrices or grids (prefer `repeat` over emitting >30 individual micro-shapes), and auto-inpainted transparent `artwork` crops for pictorial illustrations and icons.\n\
-Completion criteria: your finished slide is verified by an objective pixel diff and an independent visual judge checking chart/bar proportions, text and numeric completeness, legibility contrast, clean text/shape separation, and unclipped artwork.";
+Completion criteria: your finished slide is verified by an objective pixel diff and an independent visual judge checking chart/bar proportions, text and numeric completeness, legibility contrast, clean text/shape separation, and unclipped artwork.\n\
+If a renderer, font, QA false-positive, or schema limitation in the harness itself prevents matching the reference, include an optional `\"harness_issue\": \"...\"` string explaining what blocked you.";
 
 const JUDGE_SYSTEM_PROMPT: &str = "\
 You are an independent visual auditor verifying a reconstructed editable PowerPoint slide against its original reference image.\n\
@@ -56,12 +57,12 @@ Compare the rendered PPTX slide, the red-highlighted pixel-diff overlay, and the
 Pacing: keep internal reasoning brief and decisive — focus on material visual discrepancies highlighted by the diff overlay and QA report rather than 1-3px font kerning differences. Output only one compact JSON object with no markdown fences.\n\
 Completion criteria:\n\
 1. Chart & geometry fidelity: every bar, diverging bar, progress bar, dot strip, trend line, card, pill badge, and divider matches the reference position, direction, length, and color.\n\
-2. Text & numeric completeness: every title, subtitle, axis label, footnote, and number (including standalone single digits beside dot strips or bars) is present, accurate, unclipped, and legible with high contrast against its background/bar fill.\n\
+2. Text & numeric completeness: every title, subtitle, axis label, footnote, and number (including standalone single digits beside dot strips or bars) is present, accurate, unclipped, and legible with high contrast against its background/bar fill. Do not fail an otherwise accurate slide solely because the bundled Noto Sans SC Bold font renders slightly lighter or with minor kerning differences compared to an ultra-black raster display font — record engine/font/QA limitations in optional `harness_issue` instead.\n\
 3. Clean separation: no bar, line, legend swatch, stray block, or card edge cuts across or covers text.\n\
 4. Artwork & editability: pictorial illustrations and icons are intact and unclipped, and the text-stripped render (Image 4) shows no residual text.\n\
 Output schema:\n\
-{\"pass\":true,\"score\":95,\"defects\":[]}\n\
-Set `pass: true` when score meets the threshold and no material visual discrepancy remains. When `pass: false`, list concrete coordinate-anchored defects (`[x,y,w,h] ...`) so the builder can fix every issue in one repair pass.";
+{\"pass\":true,\"score\":95,\"defects\":[],\"harness_issue\":\"\"}\n\
+Set `pass: true` when score meets the threshold and no material visual discrepancy remains. Omit `harness_issue` (or leave it empty) unless a harness, font, renderer, or QA false-positive limitation itself caused a discrepancy. When `pass: false`, list concrete coordinate-anchored defects (`[x,y,w,h] ...`) so the builder can fix every issue in one repair pass.";
 
 /// 5x7 crisp bitmap glyphs for digits `0..=9` used to draw the coordinate ruler.
 const DIGITS_5X7: [[u8; 7]; 10] = [
@@ -155,6 +156,8 @@ pub struct DirectPageState {
     pub last_qa: Option<Value>,
     #[serde(default)]
     pub last_judge: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harness_issues: Vec<Value>,
     #[serde(default)]
     pub consumed_outputs: Vec<String>,
 }
@@ -951,6 +954,7 @@ pub fn step_direct(
             "hard_issues": qa_issues,
             "judge_score": judge_score,
             "mismatch_pct": mismatch_pct,
+            "harness_issues": state.harness_issues,
             "last_error": state.last_error
         }));
         if state.done {
@@ -1081,6 +1085,20 @@ fn process_page_reply(
             return save_state(workspace, short_id, page_id, &state);
         }
     };
+
+    let author_phase = if state.stage == DirectStage::Build {
+        "build"
+    } else {
+        "repair"
+    };
+    for issue in extract_harness_issues(&parsed) {
+        state.harness_issues.push(json!({
+            "attempt": attempt,
+            "role": "author",
+            "phase": author_phase,
+            "issue": issue
+        }));
+    }
 
     let prev_author: Option<Value> = state
         .last_author_path
@@ -1301,6 +1319,16 @@ fn process_judge_reply(
         })
         .unwrap_or_default();
 
+    let attempt = state.attempts.saturating_sub(1);
+    for issue in extract_harness_issues(&parsed) {
+        state.harness_issues.push(json!({
+            "attempt": attempt,
+            "role": "judge",
+            "phase": "judge",
+            "issue": issue
+        }));
+    }
+
     let qa_hard = state
         .last_qa
         .as_ref()
@@ -1328,6 +1356,35 @@ fn process_judge_reply(
     }
 
     save_state(workspace, short_id, page_id, &state)
+}
+
+fn extract_harness_issues(parsed: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let push_clean = |out: &mut Vec<String>, s: &str| {
+        let trimmed = s.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("n/a")
+            || trimmed.eq_ignore_ascii_case("null")
+        {
+            return;
+        }
+        out.push(truncate_str(trimmed, MAX_ERROR_CHARS));
+    };
+    for key in ["harness_issue", "harness_issues"] {
+        match parsed.get(key) {
+            Some(Value::String(s)) => push_clean(&mut out, s),
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        push_clean(&mut out, s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Pure-Rust objective visual diff between reference and rendered editable slide.
@@ -3113,37 +3170,58 @@ fn run_deterministic_qa(prep: &DirectPagePrep, spec: &Value, inspect: &Value) ->
                 }
             }
         }
-        let is_connector = s.get("path").is_some()
+        let path_str = s.get("path").and_then(Value::as_str);
+        let is_filled = s["color"]
+            .as_str()
+            .is_some_and(|c| !c.eq_ignore_ascii_case("none"));
+        let is_connector = (path_str.is_some() && (!is_filled || s.get("border_color").is_some()))
             || matches!(
                 s["preset"].as_str(),
                 Some("line" | "straightConnector1" | "bentConnector3" | "curvedConnector3")
             )
-            || (s["color"].as_str() == Some("none")
+            || (!is_filled
                 && !matches!(
                     s["preset"].as_str(),
                     Some("ellipse" | "donut" | "diamond" | "triangle" | "star5")
                 )
                 && sb[2].min(sb[3]) <= 45.0);
         if is_connector {
+            let rot = s["rotation"].as_f64().unwrap_or(0.0);
+            let path_segs = path_str
+                .map(|p| path_to_canvas_segments(p, sb, rot))
+                .filter(|segs| !segs.is_empty());
             for &(tid, tb) in &boxes {
-                let ix = (sb[0] + sb[2]).min(tb[0] + tb[2] - 4.0) - sb[0].max(tb[0] + 4.0);
-                let iy = (sb[1] + sb[3]).min(tb[1] + tb[3] - 4.0) - sb[1].max(tb[1] + 4.0);
-                if (ix > 14.0 && iy > 3.0) || (iy > 14.0 && ix > 3.0) {
+                let hits = if let Some(segs) = &path_segs {
+                    let inset = 3.0f64.min(tb[2] * 0.25).min(tb[3] * 0.25);
+                    let inner = [
+                        tb[0] + inset,
+                        tb[1] + inset,
+                        (tb[2] - 2.0 * inset).max(1.0),
+                        (tb[3] - 2.0 * inset).max(1.0),
+                    ];
+                    let inside_len: f64 = segs
+                        .iter()
+                        .map(|&(p0, p1)| segment_rect_clipped_len(p0, p1, inner))
+                        .sum();
+                    inside_len > 6.0
+                } else {
+                    let ix = (sb[0] + sb[2]).min(tb[0] + tb[2] - 4.0) - sb[0].max(tb[0] + 4.0);
+                    let iy = (sb[1] + sb[3]).min(tb[1] + tb[3] - 4.0) - sb[1].max(tb[1] + 4.0);
+                    (ix > 14.0 && iy > 3.0) || (iy > 14.0 && ix > 3.0)
+                };
+                if hits {
                     hard_issues.push(json!({
                         "code": "CONNECTOR_HITS_TEXT",
                         "shape_id": sid,
                         "text_id": tid,
                         "shape_box": sb,
                         "text_box": tb,
-                        "fix": format!("Move connector `{sid}` box outside `{tid}` (remember `box` is [left_x, top_y, width, height]!)")
+                        "fix": format!("Adjust connector `{sid}` path/box or shift `{tid}` so the line does not cross text")
                     }));
                 }
             }
         }
         // Check filled legend swatches or horizontal chart bars colliding with external text labels.
-        let is_filled = s["color"]
-            .as_str()
-            .is_some_and(|c| !c.eq_ignore_ascii_case("none"));
         let is_rect_bar = matches!(s["preset"].as_str(), Some("rect" | "roundRect"));
         if !is_connector && is_filled && is_rect_bar {
             let sx0 = sb[0];
@@ -3300,7 +3378,7 @@ fn build_judge_prompt(
         - Check all chart bars, diverging bars, progress bars, dot matrices, trend curves, badges, cards, and dividers for exact presence, direction, length, alignment, and color.\n\
         - Check all titles, labels, footnotes, and numeric values (including single-digit scores beside dot strips/bars) for completeness, contrast, and clean separation from bars/lines/swatches.\n\
         - Check pictorial artwork/icons for clipping and verify Image (4) shows no residual text.\n\
-        Reply with ONLY one JSON object: {{\"pass\":true/false,\"score\":0..100,\"defects\":[\"[x,y,w,h] ...\"]}}.\n",
+        Reply with ONLY one JSON object: {{\"pass\":true/false,\"score\":0..100,\"defects\":[\"[x,y,w,h] ...\"],\"harness_issue\":\"\"}} (omit `harness_issue` when none).\n",
         prep.page_id,
         state.turn,
         MAX_BUILD_ROUNDS,
@@ -3537,6 +3615,7 @@ pub fn finalize_direct(
     let mut merged_pages = Vec::with_capacity(page_ids.len());
     let mut canvas: Option<Value> = None;
     let mut audit_rows = Vec::with_capacity(page_ids.len());
+    let mut all_harness_issues = Vec::new();
     let mut approved_slides = 0usize;
     let mut unapproved_slides = Vec::new();
 
@@ -3556,13 +3635,21 @@ pub fn finalize_direct(
             .and_then(|q| q["hard_issues"].as_array())
             .map(Vec::len)
             .unwrap_or(0);
+        for hi in &state.harness_issues {
+            let mut row = hi.clone();
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("page".into(), json!(pid));
+            }
+            all_harness_issues.push(row);
+        }
         audit_rows.push(json!({
             "id": pid,
             "approved": state.approved,
             "build_rounds": state.turn,
             "hard_issues": hard_issues,
             "judge": state.last_judge,
-            "visual_diff": state.last_visual_diff
+            "visual_diff": state.last_visual_diff,
+            "harness_issues": state.harness_issues
         }));
         let spec_rel = state
             .last_spec_path
@@ -3675,6 +3762,7 @@ pub fn finalize_direct(
         "render_dir": render_dir,
         "rendered_slides": rendered_slides,
         "font_summary": inspect["font_summary"],
+        "harness_issues": all_harness_issues,
         "pages": audit_rows
     }))
 }
@@ -3784,6 +3872,403 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         out.push_str("...");
         out
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PathToken {
+    Cmd(char),
+    Num(f64),
+}
+
+fn tokenize_svg_path(d: &str) -> Vec<PathToken> {
+    let bytes = d.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || b == b',' {
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() {
+            out.push(PathToken::Cmd(b as char));
+            i += 1;
+            continue;
+        }
+        if b == b'-' || b == b'+' || b == b'.' || b.is_ascii_digit() {
+            let start = i;
+            if b == b'-' || b == b'+' {
+                i += 1;
+            }
+            let mut seen_dot = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c.is_ascii_digit() {
+                    i += 1;
+                } else if c == b'.' && !seen_dot {
+                    seen_dot = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                let exp_start = i;
+                i += 1;
+                if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                    i += 1;
+                }
+                let digits_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == digits_start {
+                    i = exp_start;
+                }
+            }
+            if let Ok(val) = d[start..i].parse::<f64>()
+                && val.is_finite()
+            {
+                out.push(PathToken::Num(val));
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Flatten an SVG `path` string (in local `[0..box_w, 0..box_h]` coordinates)
+/// into canvas-pixel line segments, subdividing quadratic and cubic Béziers.
+pub(crate) fn path_to_canvas_segments(
+    path: &str,
+    shape_box: [f64; 4],
+    rotation_deg: f64,
+) -> Vec<([f64; 2], [f64; 2])> {
+    const BEZIER_STEPS: usize = 8;
+    let tokens = tokenize_svg_path(path);
+    let ox = shape_box[0];
+    let oy = shape_box[1];
+    let cx = shape_box[0] + shape_box[2] * 0.5;
+    let cy = shape_box[1] + shape_box[3] * 0.5;
+    let (sin_r, cos_r) = if rotation_deg.abs() > 1e-6 {
+        rotation_deg.to_radians().sin_cos()
+    } else {
+        (0.0, 1.0)
+    };
+    let to_canvas = |p: [f64; 2]| -> [f64; 2] {
+        let px = ox + p[0];
+        let py = oy + p[1];
+        if rotation_deg.abs() <= 1e-6 {
+            [px, py]
+        } else {
+            let dx = px - cx;
+            let dy = py - cy;
+            [cx + dx * cos_r - dy * sin_r, cy + dx * sin_r + dy * cos_r]
+        }
+    };
+
+    let mut segs = Vec::new();
+    let mut cur = [0.0f64, 0.0];
+    let mut sub_start = [0.0f64, 0.0];
+    let mut last_ctrl: Option<[f64; 2]> = None;
+    let mut last_cmd = '\0';
+    let mut cmd = '\0';
+    let mut i = 0usize;
+
+    let take_nums = |tokens: &[PathToken], i: &mut usize, n: usize| -> Option<Vec<f64>> {
+        if *i + n > tokens.len() {
+            return None;
+        }
+        let mut nums = Vec::with_capacity(n);
+        for k in 0..n {
+            match tokens[*i + k] {
+                PathToken::Num(v) => nums.push(v),
+                PathToken::Cmd(_) => return None,
+            }
+        }
+        *i += n;
+        Some(nums)
+    };
+
+    while i < tokens.len() {
+        if let PathToken::Cmd(c) = tokens[i] {
+            cmd = c;
+            i += 1;
+            if matches!(cmd, 'Z' | 'z') {
+                if (cur[0] - sub_start[0]).hypot(cur[1] - sub_start[1]) > 1e-3 {
+                    segs.push((to_canvas(cur), to_canvas(sub_start)));
+                }
+                cur = sub_start;
+                last_ctrl = None;
+                last_cmd = cmd;
+                continue;
+            }
+        }
+        if cmd == '\0' {
+            break;
+        }
+        match cmd {
+            'M' | 'm' => {
+                let Some(n) = take_nums(&tokens, &mut i, 2) else {
+                    break;
+                };
+                cur = if cmd == 'm' {
+                    [cur[0] + n[0], cur[1] + n[1]]
+                } else {
+                    [n[0], n[1]]
+                };
+                sub_start = cur;
+                last_ctrl = None;
+                last_cmd = cmd;
+                // Per SVG path spec, subsequent pairs after M/m are implicit L/l.
+                cmd = if cmd == 'm' { 'l' } else { 'L' };
+            }
+            'L' | 'l' => {
+                let Some(n) = take_nums(&tokens, &mut i, 2) else {
+                    break;
+                };
+                let next = if cmd == 'l' {
+                    [cur[0] + n[0], cur[1] + n[1]]
+                } else {
+                    [n[0], n[1]]
+                };
+                segs.push((to_canvas(cur), to_canvas(next)));
+                cur = next;
+                last_ctrl = None;
+                last_cmd = cmd;
+            }
+            'H' | 'h' => {
+                let Some(n) = take_nums(&tokens, &mut i, 1) else {
+                    break;
+                };
+                let next = [if cmd == 'h' { cur[0] + n[0] } else { n[0] }, cur[1]];
+                segs.push((to_canvas(cur), to_canvas(next)));
+                cur = next;
+                last_ctrl = None;
+                last_cmd = cmd;
+            }
+            'V' | 'v' => {
+                let Some(n) = take_nums(&tokens, &mut i, 1) else {
+                    break;
+                };
+                let next = [cur[0], if cmd == 'v' { cur[1] + n[0] } else { n[0] }];
+                segs.push((to_canvas(cur), to_canvas(next)));
+                cur = next;
+                last_ctrl = None;
+                last_cmd = cmd;
+            }
+            'C' | 'c' => {
+                let Some(n) = take_nums(&tokens, &mut i, 6) else {
+                    break;
+                };
+                let rel = cmd == 'c';
+                let c1 = if rel {
+                    [cur[0] + n[0], cur[1] + n[1]]
+                } else {
+                    [n[0], n[1]]
+                };
+                let c2 = if rel {
+                    [cur[0] + n[2], cur[1] + n[3]]
+                } else {
+                    [n[2], n[3]]
+                };
+                let p3 = if rel {
+                    [cur[0] + n[4], cur[1] + n[5]]
+                } else {
+                    [n[4], n[5]]
+                };
+                let mut prev = cur;
+                for step in 1..=BEZIER_STEPS {
+                    let t = step as f64 / BEZIER_STEPS as f64;
+                    let u = 1.0 - t;
+                    let pt = [
+                        u * u * u * cur[0]
+                            + 3.0 * u * u * t * c1[0]
+                            + 3.0 * u * t * t * c2[0]
+                            + t * t * t * p3[0],
+                        u * u * u * cur[1]
+                            + 3.0 * u * u * t * c1[1]
+                            + 3.0 * u * t * t * c2[1]
+                            + t * t * t * p3[1],
+                    ];
+                    segs.push((to_canvas(prev), to_canvas(pt)));
+                    prev = pt;
+                }
+                cur = p3;
+                last_ctrl = Some(c2);
+                last_cmd = cmd;
+            }
+            'S' | 's' => {
+                let Some(n) = take_nums(&tokens, &mut i, 4) else {
+                    break;
+                };
+                let rel = cmd == 's';
+                let c1 = if matches!(last_cmd, 'C' | 'c' | 'S' | 's')
+                    && let Some(prev_c) = last_ctrl
+                {
+                    [2.0 * cur[0] - prev_c[0], 2.0 * cur[1] - prev_c[1]]
+                } else {
+                    cur
+                };
+                let c2 = if rel {
+                    [cur[0] + n[0], cur[1] + n[1]]
+                } else {
+                    [n[0], n[1]]
+                };
+                let p3 = if rel {
+                    [cur[0] + n[2], cur[1] + n[3]]
+                } else {
+                    [n[2], n[3]]
+                };
+                let mut prev = cur;
+                for step in 1..=BEZIER_STEPS {
+                    let t = step as f64 / BEZIER_STEPS as f64;
+                    let u = 1.0 - t;
+                    let pt = [
+                        u * u * u * cur[0]
+                            + 3.0 * u * u * t * c1[0]
+                            + 3.0 * u * t * t * c2[0]
+                            + t * t * t * p3[0],
+                        u * u * u * cur[1]
+                            + 3.0 * u * u * t * c1[1]
+                            + 3.0 * u * t * t * c2[1]
+                            + t * t * t * p3[1],
+                    ];
+                    segs.push((to_canvas(prev), to_canvas(pt)));
+                    prev = pt;
+                }
+                cur = p3;
+                last_ctrl = Some(c2);
+                last_cmd = cmd;
+            }
+            'Q' | 'q' => {
+                let Some(n) = take_nums(&tokens, &mut i, 4) else {
+                    break;
+                };
+                let rel = cmd == 'q';
+                let c1 = if rel {
+                    [cur[0] + n[0], cur[1] + n[1]]
+                } else {
+                    [n[0], n[1]]
+                };
+                let p2 = if rel {
+                    [cur[0] + n[2], cur[1] + n[3]]
+                } else {
+                    [n[2], n[3]]
+                };
+                let mut prev = cur;
+                for step in 1..=BEZIER_STEPS {
+                    let t = step as f64 / BEZIER_STEPS as f64;
+                    let u = 1.0 - t;
+                    let pt = [
+                        u * u * cur[0] + 2.0 * u * t * c1[0] + t * t * p2[0],
+                        u * u * cur[1] + 2.0 * u * t * c1[1] + t * t * p2[1],
+                    ];
+                    segs.push((to_canvas(prev), to_canvas(pt)));
+                    prev = pt;
+                }
+                cur = p2;
+                last_ctrl = Some(c1);
+                last_cmd = cmd;
+            }
+            'T' | 't' => {
+                let Some(n) = take_nums(&tokens, &mut i, 2) else {
+                    break;
+                };
+                let rel = cmd == 't';
+                let c1 = if matches!(last_cmd, 'Q' | 'q' | 'T' | 't')
+                    && let Some(prev_c) = last_ctrl
+                {
+                    [2.0 * cur[0] - prev_c[0], 2.0 * cur[1] - prev_c[1]]
+                } else {
+                    cur
+                };
+                let p2 = if rel {
+                    [cur[0] + n[0], cur[1] + n[1]]
+                } else {
+                    [n[0], n[1]]
+                };
+                let mut prev = cur;
+                for step in 1..=BEZIER_STEPS {
+                    let t = step as f64 / BEZIER_STEPS as f64;
+                    let u = 1.0 - t;
+                    let pt = [
+                        u * u * cur[0] + 2.0 * u * t * c1[0] + t * t * p2[0],
+                        u * u * cur[1] + 2.0 * u * t * c1[1] + t * t * p2[1],
+                    ];
+                    segs.push((to_canvas(prev), to_canvas(pt)));
+                    prev = pt;
+                }
+                cur = p2;
+                last_ctrl = Some(c1);
+                last_cmd = cmd;
+            }
+            'A' | 'a' => {
+                let Some(n) = take_nums(&tokens, &mut i, 7) else {
+                    break;
+                };
+                let next = if cmd == 'a' {
+                    [cur[0] + n[5], cur[1] + n[6]]
+                } else {
+                    [n[5], n[6]]
+                };
+                segs.push((to_canvas(cur), to_canvas(next)));
+                cur = next;
+                last_ctrl = None;
+                last_cmd = cmd;
+            }
+            _ => break,
+        }
+    }
+    segs
+}
+
+/// Exact Liang-Barsky clip: returns the length of segment `p0 -> p1` lying inside `rect`.
+fn segment_rect_clipped_len(p0: [f64; 2], p1: [f64; 2], rect: [f64; 4]) -> f64 {
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let seg_len = dx.hypot(dy);
+    if seg_len <= 1e-6 {
+        return 0.0;
+    }
+    let xmin = rect[0];
+    let ymin = rect[1];
+    let xmax = rect[0] + rect[2];
+    let ymax = rect[1] + rect[3];
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+    let tests = [
+        (-dx, p0[0] - xmin),
+        (dx, xmax - p0[0]),
+        (-dy, p0[1] - ymin),
+        (dy, ymax - p0[1]),
+    ];
+    for (p, q) in tests {
+        if p.abs() <= 1e-12 {
+            if q < 0.0 {
+                return 0.0;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return 0.0;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return 0.0;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    if t1 <= t0 { 0.0 } else { (t1 - t0) * seg_len }
 }
 
 #[cfg(test)]
@@ -4052,6 +4537,144 @@ mod tests {
         let loaded = image::open(&dest).unwrap();
         assert_eq!(loaded.width(), 1344);
         assert_eq!(loaded.height(), 756);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_segment_connector_qa_ignores_empty_diagonal_triangle_and_flags_true_crossing() {
+        let prep = DirectPagePrep {
+            page_id: "P17".into(),
+            ref_path: "ref.png".into(),
+            ref_sha256: "abc".into(),
+            bg_path: "bg.png".into(),
+            bg_sha256: "def".into(),
+            is_raw_image: true,
+            canvas_color: Some("F8F6F1".into()),
+            canvas: CanvasSpec {
+                width_px: 1344.0,
+                height_px: 756.0,
+                width_in: 13.3333,
+                height_in: 7.5,
+            },
+            ref_ruler: "ref-ruler.jpg".into(),
+            bg_preview: None,
+            ocr_lines: vec![],
+            inputs_excerpt: Value::Null,
+        };
+        let spec = json!({
+            "styles": { "s": { "size_pt": 12.0, "wrap": false, "bold": false } },
+            "pages": [{
+                "texts": [
+                    // Cleanly sits inside bull_line's AABB [188..548, 314..506] below the diagonal.
+                    { "id": "t_clean_below", "text": "$15B Base", "style": "s", "box": [360.0, 445.0, 95.0, 22.0] },
+                    // Actually crossed by bull_line segment (308,433) -> (428,361).
+                    { "id": "t_crossed", "text": "$30B Bull", "style": "s", "box": [335.0, 385.0, 95.0, 22.0] },
+                    // Cleanly nestled under cubic Bezier arch spanning [700..940, 200..320].
+                    { "id": "t_under_arch", "text": "Compute", "style": "s", "box": [780.0, 275.0, 80.0, 22.0] },
+                    // Sliced across the top crest of the cubic Bezier arch (~y=230).
+                    { "id": "t_hits_arch", "text": "Overlap", "style": "s", "box": [780.0, 218.0, 80.0, 22.0] }
+                ],
+                "native_shapes": [
+                    {
+                        "id": "bull_line",
+                        "preset": "roundRect",
+                        "color": "none",
+                        "border_color": "3B5C63",
+                        "border_pt": 2.5,
+                        "box": [188.0, 314.0, 360.0, 192.0],
+                        "path": "M 0 192 L 120 119 L 240 47 L 360 0"
+                    },
+                    {
+                        "id": "arch_arrow",
+                        "preset": "roundRect",
+                        "color": "none",
+                        "border_color": "C49732",
+                        "border_pt": 2.0,
+                        "box": [700.0, 200.0, 240.0, 120.0],
+                        "path": "M 0 120 C 0 0 240 0 240 120"
+                    },
+                    // Borderless filled confidence band behind text must not trigger connector QA.
+                    {
+                        "id": "fan_band",
+                        "preset": "roundRect",
+                        "color": "E8EFEF",
+                        "box": [188.0, 314.0, 360.0, 192.0],
+                        "path": "M 0 192 L 360 0 L 360 192 Z"
+                    }
+                ]
+            }]
+        });
+        let qa = run_deterministic_qa(&prep, &spec, &Value::Null);
+        let issues = qa["hard_issues"].as_array().unwrap();
+        let connector_hits: Vec<(&str, &str)> = issues
+            .iter()
+            .filter(|i| i["code"] == "CONNECTOR_HITS_TEXT")
+            .map(|i| {
+                (
+                    i["shape_id"].as_str().unwrap_or(""),
+                    i["text_id"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
+        assert!(
+            connector_hits.contains(&("bull_line", "t_crossed")),
+            "expected diagonal crossing to be flagged: {connector_hits:?}"
+        );
+        assert!(
+            !connector_hits.contains(&("bull_line", "t_clean_below")),
+            "clean label inside empty diagonal AABB must not be flagged: {connector_hits:?}"
+        );
+        assert!(
+            connector_hits.contains(&("arch_arrow", "t_hits_arch")),
+            "expected Bezier arch crossing to be flagged: {connector_hits:?}"
+        );
+        assert!(
+            !connector_hits.contains(&("arch_arrow", "t_under_arch")),
+            "label nestled under Bezier arch must not be flagged: {connector_hits:?}"
+        );
+        assert!(
+            !connector_hits.iter().any(|&(sid, _)| sid == "fan_band"),
+            "borderless filled path backdrop must not be flagged: {connector_hits:?}"
+        );
+    }
+
+    #[test]
+    fn harness_issues_extracted_and_recorded_on_judge_approval() {
+        assert!(extract_harness_issues(&json!({"harness_issue": ""})).is_empty());
+        assert!(extract_harness_issues(&json!({"harness_issue": "None"})).is_empty());
+        assert_eq!(
+            extract_harness_issues(&json!({"harness_issue": "Noto Sans SC lacks Black weight"})),
+            vec!["Noto Sans SC lacks Black weight"]
+        );
+        assert_eq!(
+            extract_harness_issues(&json!({"harness_issues": ["a", "", "b"]})),
+            vec!["a", "b"]
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("octos-harness-issue-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let state = DirectPageState {
+            turn: 1,
+            attempts: 2,
+            stage: DirectStage::Judge,
+            ..Default::default()
+        };
+        let reply = r#"{"pass":true,"score":93,"defects":[],"harness_issue":"Bundled Noto Sans SC Bold is lighter than reference Black display weight"}"#;
+        process_judge_reply(&dir, "s1", "P01", state, reply, 90).unwrap();
+        let saved = load_state(&dir, "s1", "P01");
+        assert!(saved.approved);
+        assert!(saved.done);
+        assert_eq!(saved.harness_issues.len(), 1);
+        assert_eq!(saved.harness_issues[0]["role"], "judge");
+        assert_eq!(saved.harness_issues[0]["attempt"], 1);
+        assert!(
+            saved.harness_issues[0]["issue"]
+                .as_str()
+                .unwrap()
+                .contains("Noto Sans SC")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
