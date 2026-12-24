@@ -144,6 +144,16 @@ struct RestylePrepareInput {
     temperature: Option<f64>,
     #[serde(default)]
     min_score: Option<u8>,
+    /// Keep author build/repair turns strictly text-only (no image attachments), using an
+    /// automatic visual `Plan` pass (or caller-supplied `layout_notes` + `cluster_labels`)
+    /// plus visual judge coordinate fixes.
+    #[serde(default)]
+    author_text_only: bool,
+    /// Audit each slide blindly against the original source PPTX render, clean blank plate,
+    /// and verbatim manuscript (hiding any Stage-1 concept `design`/`reference` image from
+    /// the visual judge so factual discrepancies in concept art are caught).
+    #[serde(default)]
+    blind_judge: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -168,6 +178,10 @@ struct WorkflowMeta {
     instructions: String,
     #[serde(default = "default_min_score")]
     min_score: u8,
+    #[serde(default)]
+    author_text_only: bool,
+    #[serde(default)]
+    blind_judge: bool,
 }
 
 pub fn call_workflow_driver(workspace: &Path, args: Value) -> Value {
@@ -457,6 +471,8 @@ fn pptx_prepare(workspace: &Path, args: &Value) -> Result<Value> {
             temperature,
             instructions: req.instructions,
             min_score,
+            author_text_only: false,
+            blind_judge: false,
         };
         let meta_full = canon_root.join(META_PATH);
         if let Some(parent) = meta_full.parent() {
@@ -511,6 +527,8 @@ fn pptx_prepare(workspace: &Path, args: &Value) -> Result<Value> {
         temperature,
         instructions: req.instructions,
         min_score,
+        author_text_only: false,
+        blind_judge: false,
     };
     let meta_full = canon_root.join(META_PATH);
     if let Some(parent) = meta_full.parent() {
@@ -890,6 +908,9 @@ fn restyle_prepare(workspace: &Path, args: &Value) -> Result<Value> {
         if let Some(r) = &p.reference {
             let _ = hash_workspace_file(&canon_root, r)?;
         }
+        if let Some(d) = &p.design {
+            let _ = hash_workspace_file(&canon_root, d)?;
+        }
         if let Some(bg) = &p.background {
             let _ = hash_workspace_file(&canon_root, bg)?;
         }
@@ -930,6 +951,7 @@ fn restyle_prepare(workspace: &Path, args: &Value) -> Result<Value> {
         &req.source,
         &req.pages,
         &mode,
+        req.author_text_only,
     )?;
 
     let meta = WorkflowMeta {
@@ -950,6 +972,8 @@ fn restyle_prepare(workspace: &Path, args: &Value) -> Result<Value> {
             .min_score
             .map(|s| s.clamp(50, 100))
             .unwrap_or_else(default_min_score),
+        author_text_only: req.author_text_only,
+        blind_judge: req.blind_judge,
     };
     let meta_full = canon_root.join(META_PATH);
     if let Some(parent) = meta_full.parent() {
@@ -962,6 +986,8 @@ fn restyle_prepare(workspace: &Path, args: &Value) -> Result<Value> {
         "status": "ready",
         "workflow": "pptx_restyle",
         "mode": mode,
+        "author_text_only": req.author_text_only,
+        "blind_judge": req.blind_judge,
         "source": req.source,
         "deliverable": req.deliverable,
         "items": page_ids,
@@ -985,11 +1011,15 @@ fn restyle_next(workspace: &Path, args: &Value) -> Result<Value> {
         short_id,
         &coordinator,
         &meta.pages,
-        mode,
-        &meta.instructions,
-        &meta.effort,
-        meta.temperature,
-        meta.min_score,
+        pptx_restyle::RestyleRunOptions {
+            mode,
+            shared_brief: &meta.instructions,
+            effort: &meta.effort,
+            temperature: meta.temperature,
+            min_score: meta.min_score,
+            author_text_only: meta.author_text_only,
+            blind_judge: meta.blind_judge,
+        },
         limit,
         &exclude_items,
     )
@@ -1772,6 +1802,207 @@ fn main() {
         assert_eq!(fin["verification"]["matched_text_slides"], 1);
         assert_eq!(fin["verification"]["matched_notes_slides"], 1);
         assert!(dir.join("out/restyled-code.pptx").is_file());
+        assert_eq!(fin["gallery"], "out/restyled-code-gallery.jpg");
+        assert!(dir.join("out/restyled-code-gallery.jpg").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pptx_restyle_route2_plan_text_only_author_and_blind_judge_flow() {
+        let dir = std::env::temp_dir().join(format!(
+            "octos-office-wf-restyle-route2-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("inputs")).unwrap();
+
+        // Build a 1-slide source deck with speaker notes.
+        RgbImage::from_pixel(640, 360, Rgb([250, 250, 250]))
+            .save(dir.join("inputs/src-bg.png"))
+            .unwrap();
+        let src_spec = json!({
+            "schema_version": 1,
+            "canvas": { "width_px": 640, "height_px": 360, "width_in": 10, "height_in": 5.625 },
+            "styles": { "h1": { "font": "Noto Sans SC", "size_pt": 24, "color": "222222", "bold": true } },
+            "pages": [{
+                "id": "S01",
+                "background": "src-bg.png",
+                "copy": { "t1": "Enterprise Agentic Compute" },
+                "notes": "Route 2 verbatim speaker notes.",
+                "texts": [{ "id": "t1", "text": "Enterprise Agentic Compute", "style": "h1", "box": [40, 30, 560, 48] }]
+            }]
+        });
+        std::fs::write(
+            dir.join("inputs/src-spec.json"),
+            serde_json::to_vec(&src_spec).unwrap(),
+        )
+        .unwrap();
+        let src_build = pptx_bridge::run_pptx_tool(
+            &dir,
+            json!({
+                "action": "build",
+                "spec": "inputs/src-spec.json",
+                "output": "inputs/src-build"
+            }),
+            Some("session:test-coord"),
+        )
+        .unwrap();
+        assert_ne!(src_build["tool_success"], false, "{src_build}");
+        std::fs::copy(
+            dir.join("inputs/src-build/editable.pptx"),
+            dir.join("inputs/source.pptx"),
+        )
+        .unwrap();
+
+        // Stage-1 concept design image and Stage-2 clean blank plate with one dark icon cluster.
+        RgbImage::from_pixel(640, 360, Rgb([242, 240, 237]))
+            .save(dir.join("inputs/design-01.jpg"))
+            .unwrap();
+        let mut blank = RgbImage::from_pixel(640, 360, Rgb([242, 240, 237]));
+        for y in 160..220 {
+            for x in 480..540 {
+                blank.put_pixel(x, y, Rgb([55, 48, 45]));
+            }
+        }
+        blank.save(dir.join("inputs/blank-01.jpg")).unwrap();
+
+        let call_driver = |payload: Value| -> Value {
+            let res = call_workflow_driver(&dir, payload);
+            assert_eq!(res["isError"], false, "driver error: {res}");
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        let prep = call_driver(json!({
+            "op": "prepare",
+            "workflow": "pptx_restyle",
+            "coordinator": "session:test-coord",
+            "input": {
+                "source": "inputs/source.pptx",
+                "deliverable": "out/route2.pptx",
+                "author_text_only": true,
+                "blind_judge": true,
+                "min_score": 90,
+                "pages": [{
+                    "slide_index": 1,
+                    "design": "inputs/design-01.jpg",
+                    "background": "inputs/blank-01.jpg"
+                }]
+            }
+        }));
+        assert_eq!(prep["author_text_only"], true);
+        assert_eq!(prep["blind_judge"], true);
+        let wf_id = prep["workflow_id"].as_str().unwrap().to_string();
+
+        // 1. Visual Plan turn runs first because author_text_only=true and layout_notes was omitted.
+        let n1 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_restyle",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        let j1 = &n1["jobs"][0];
+        assert_eq!(j1["phase"], "plan");
+        assert_eq!(j1["role"], "judge");
+        assert_eq!(j1["attachments"].as_array().unwrap().len(), 2);
+        std::fs::write(
+            dir.join(j1["output_path"].as_str().unwrap()),
+            r#"{"cluster_labels":["Server rack illustration"],"layout_notes":"Left masthead at x=24..560, keep right icon at x=720..810 uncovered."}"#,
+        )
+        .unwrap();
+
+        // 2. Author Build turn receives ZERO image attachments + labeled cluster + layout blueprint.
+        let n2 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_restyle",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        let j2 = &n2["jobs"][0];
+        assert_eq!(j2["phase"], "build");
+        assert_eq!(j2["role"], "author");
+        assert!(
+            j2["attachments"].as_array().unwrap().is_empty(),
+            "author_text_only build must attach zero images: {j2}"
+        );
+        let p2 = j2["prompt"].as_str().unwrap();
+        assert!(p2.contains("Server rack illustration"));
+        assert!(p2.contains("Left masthead at x=24..560"));
+        let rust_reply = r##"```rust
+include!("restyle_sdk.rs");
+
+fn main() {
+    let shapes = vec![
+        hline("rule1", 24.0, 560.0, 92.0, RULE, 0.75),
+        dot("d1", 40.0, 140.0, 4.5, SLATE),
+        ring("r1", 56.0, 140.0, 4.5, RULE, 0.9),
+    ];
+    let texts = vec![
+        txt(1, 24.0, 32.0, 540.0, 48.0).size(24.0).color(INK).bold(true).anchor("middle"),
+    ];
+    emit_slide_spec(1, "inputs/blank-01.jpg", &shapes, &texts);
+}
+```"##;
+        std::fs::write(dir.join(j2["output_path"].as_str().unwrap()), rust_reply).unwrap();
+
+        // 3. Blind Judge inspects original source + blank plate + render + anti-cheat, NEVER Stage-1 design/compare/diff.
+        let n3 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_restyle",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        let j3 = &n3["jobs"][0];
+        assert_eq!(j3["phase"], "judge");
+        assert_eq!(j3["role"], "judge");
+        let judge_atts: Vec<&str> = j3["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            judge_atts
+                .iter()
+                .any(|a| a.contains("source-rendered/slide-001.png")),
+            "blind judge must inspect original source slide: {judge_atts:?}"
+        );
+        assert!(
+            !judge_atts
+                .iter()
+                .any(|a| a.contains("compare-") || a.contains("diff-") || a.contains("ref-ruler")),
+            "blind judge must NOT see Stage-1 design/compare/diff: {judge_atts:?}"
+        );
+        assert!(
+            j3["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("Enterprise Agentic Compute")
+        );
+        std::fs::write(
+            dir.join(j3["output_path"].as_str().unwrap()),
+            r#"{"pass":true,"score":93,"defects":[]}"#,
+        )
+        .unwrap();
+
+        let n4 = call_driver(json!({
+            "op": "next",
+            "workflow": "pptx_restyle",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        assert_eq!(n4["done"], true);
+
+        let fin = call_driver(json!({
+            "op": "finalize",
+            "workflow": "pptx_restyle",
+            "coordinator": "session:test-coord",
+            "workflow_id": wf_id
+        }));
+        assert_eq!(fin["status"], "assembled");
+        assert_eq!(fin["verification"]["status"], "verified");
+        assert_eq!(fin["gallery"], "out/route2-gallery.jpg");
+        assert!(dir.join("out/route2-gallery.jpg").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

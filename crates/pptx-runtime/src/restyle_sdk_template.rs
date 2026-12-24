@@ -240,6 +240,33 @@ pub fn dot(id: impl Display, cx: f64, cy: f64, r: f64, fill: impl AsRef<str>) ->
     }
 }
 
+/// True circular hollow ring centered at `(cx, cy)` with radius `r` (avoids squarish rounded-rect artifacts).
+#[allow(dead_code)]
+pub fn ring(
+    id: impl Display,
+    cx: f64,
+    cy: f64,
+    r: f64,
+    border: impl AsRef<str>,
+    pt: f64,
+) -> Shp {
+    Shp {
+        id: id.to_string(),
+        preset: "ellipse".to_string(),
+        bounds: [cx - r, cy - r, 2.0 * r, 2.0 * r],
+        color: "none".to_string(),
+        border_color: Some(border.as_ref().to_string()),
+        border_pt: Some(pt),
+        dash: None,
+        head_end: None,
+        tail_end: None,
+        path: None,
+        corner_radius_pt: None,
+        z: 0,
+        rotation: 0.0,
+    }
+}
+
 #[allow(dead_code)]
 pub fn seg(
     id: impl Display,
