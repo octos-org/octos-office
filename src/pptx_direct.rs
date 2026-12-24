@@ -986,11 +986,11 @@ pub fn step_direct(
                     "attachments": attachments,
                     "prompt": prompt,
                     "allowed_tools": [],
-                    "max_model_calls": 1,
+                    "max_model_calls": 2,
                     "fresh_session": true,
                     "effort": judge_effort_for(effort),
                     "temperature": temperature,
-                    "max_output_tokens": 8192u32,
+                    "max_output_tokens": 16384u32,
                     "output_path": output_path,
                     "state_key": format!("direct:{pid}:judge:a{}", state.attempts)
                 })
@@ -1022,7 +1022,7 @@ pub fn step_direct(
                     "attachments": attachments,
                     "prompt": prompt,
                     "allowed_tools": [],
-                    "max_model_calls": 1,
+                    "max_model_calls": 2,
                     "fresh_session": true,
                     "effort": turn_effort,
                     "temperature": temperature,

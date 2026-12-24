@@ -558,11 +558,11 @@ pub fn step_restyle(
                     "attachments": attachments,
                     "prompt": prompt,
                     "allowed_tools": [],
-                    "max_model_calls": 1,
+                    "max_model_calls": 2,
                     "fresh_session": true,
                     "effort": pptx_direct::judge_effort_for(opts.effort),
                     "temperature": opts.temperature,
-                    "max_output_tokens": 4096u32,
+                    "max_output_tokens": 8192u32,
                     "output_path": output_path,
                     "state_key": format!("restyle:{pid}:plan:a{}", state.attempts)
                 })
@@ -590,11 +590,11 @@ pub fn step_restyle(
                     "attachments": attachments,
                     "prompt": prompt,
                     "allowed_tools": [],
-                    "max_model_calls": 1,
+                    "max_model_calls": 2,
                     "fresh_session": true,
                     "effort": pptx_direct::judge_effort_for(opts.effort),
                     "temperature": opts.temperature,
-                    "max_output_tokens": 8192u32,
+                    "max_output_tokens": 16384u32,
                     "output_path": output_path,
                     "state_key": format!("restyle:{pid}:judge:a{}", state.attempts)
                 })
@@ -638,7 +638,7 @@ pub fn step_restyle(
                     "attachments": attachments,
                     "prompt": prompt,
                     "allowed_tools": [],
-                    "max_model_calls": 1,
+                    "max_model_calls": 2,
                     "fresh_session": true,
                     "effort": pptx_direct::escalate_repair_effort(opts.effort, state.turn),
                     "temperature": opts.temperature,
