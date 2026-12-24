@@ -487,7 +487,7 @@ fn pptx_prepare(workspace: &Path, args: &Value) -> Result<Value> {
             "deliverable": req.deliverable,
             "items": page_ids,
             "max_rounds": DIRECT_MAX_ROUNDS,
-            "max_calls_per_turn": 1
+            "max_calls_per_turn": 2
         }));
     }
 
@@ -543,7 +543,7 @@ fn pptx_prepare(workspace: &Path, args: &Value) -> Result<Value> {
         "deliverable": req.deliverable,
         "items": page_ids,
         "max_rounds": if mode == MODE_DIRECT { DIRECT_MAX_ROUNDS } else { DEFAULT_MAX_ROUNDS },
-        "max_calls_per_turn": if mode == MODE_PACKED || mode == MODE_DIRECT { 1 } else { DEFAULT_MAX_CALLS_PER_TURN }
+        "max_calls_per_turn": if mode == MODE_PACKED || mode == MODE_DIRECT { 2 } else { DEFAULT_MAX_CALLS_PER_TURN }
     }))
 }
 
@@ -992,7 +992,7 @@ fn restyle_prepare(workspace: &Path, args: &Value) -> Result<Value> {
         "deliverable": req.deliverable,
         "items": page_ids,
         "max_rounds": DIRECT_MAX_ROUNDS,
-        "max_calls_per_turn": 1
+        "max_calls_per_turn": 2
     }))
 }
 
@@ -1177,7 +1177,7 @@ mod tests {
         assert_eq!(j1["phase"], "make");
         assert_eq!(j1["fresh_session"], true);
         assert_eq!(j1["allowed_tools"], json!([]));
-        assert_eq!(j1["max_model_calls"], 1);
+        assert_eq!(j1["max_model_calls"], 2);
         assert_eq!(j1["attachments"].as_array().unwrap().len(), 2);
         let maker_out = j1["output_path"].as_str().unwrap();
 
@@ -1904,6 +1904,8 @@ fn main() {
         let j1 = &n1["jobs"][0];
         assert_eq!(j1["phase"], "plan");
         assert_eq!(j1["role"], "judge");
+        assert_eq!(j1["max_model_calls"], 2);
+        assert_eq!(j1["max_output_tokens"], 8192);
         assert_eq!(j1["attachments"].as_array().unwrap().len(), 2);
         std::fs::write(
             dir.join(j1["output_path"].as_str().unwrap()),
@@ -1955,6 +1957,8 @@ fn main() {
         let j3 = &n3["jobs"][0];
         assert_eq!(j3["phase"], "judge");
         assert_eq!(j3["role"], "judge");
+        assert_eq!(j3["max_model_calls"], 2);
+        assert_eq!(j3["max_output_tokens"], 16384);
         let judge_atts: Vec<&str> = j3["attachments"]
             .as_array()
             .unwrap()

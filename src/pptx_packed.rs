@@ -2114,7 +2114,7 @@ pub fn build_packed_jobs(
                     prompt,
                     sk,
                     "low",
-                    8192u32,
+                    16384u32,
                 )
             }
             _ => continue,
@@ -2130,7 +2130,7 @@ pub fn build_packed_jobs(
             "attachments": attachments,
             "prompt": prompt,
             "allowed_tools": [],
-            "max_model_calls": 1,
+            "max_model_calls": 2,
             "fresh_session": true,
             "effort": effort,
             "max_output_tokens": max_out,
