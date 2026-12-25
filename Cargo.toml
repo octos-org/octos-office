@@ -2,6 +2,12 @@
 resolver = "3"
 members = [".", "crates/pptx-runtime", "crates/designcraft-runtime"]
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 strip = "symbols"
 
