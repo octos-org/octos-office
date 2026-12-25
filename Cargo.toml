@@ -1,6 +1,6 @@
 [workspace]
-resolver = "2"
-members = [".", "crates/pptx-runtime"]
+resolver = "3"
+members = [".", "crates/pptx-runtime", "crates/designcraft-runtime"]
 
 [profile.release]
 strip = "symbols"
@@ -11,7 +11,7 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
-description = "Standalone Office & Native DeckCraft PPTX CLI and MCP server for Octos (DOCX, XLSX, PPTX)"
+description = "Standalone Office, Native DeckCraft PPTX & DesignCraft Editorial CLI and MCP server for Octos (DOCX, XLSX, PPTX, PDF/X-4, IDML)"
 repository = "https://github.com/octos-org/octos-office"
 
 [[bin]]
@@ -24,6 +24,7 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 eyre = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+octos-designcraft = { path = "crates/designcraft-runtime" }
 octos-pptx = { path = "crates/pptx-runtime" }
 quick-xml = "0.38"
 serde = { version = "1", features = ["derive"] }
@@ -38,4 +39,13 @@ zip = { version = "9.2.2", default-features = false, features = ["deflate"] }
 unsafe_code = "forbid"
 
 [patch.crates-io]
-krilla = { git = "https://github.com/storytold/craft-libs", rev = "c7f3ca30aba60683533097983e3a3a18eace6348", version = "=0.8.2" }
+krilla = { git = "https://github.com/storytold/craft-libs", rev = "4b2db88329881496f2c1311ec43f22f86d582008", version = "=0.8.2" }
+hayro = { git = "https://github.com/storytold/craft-libs", rev = "4b2db88329881496f2c1311ec43f22f86d582008", version = "=0.7.1" }
+hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "4b2db88329881496f2c1311ec43f22f86d582008", version = "=0.7.0" }
+hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "4b2db88329881496f2c1311ec43f22f86d582008", version = "=0.7.2" }
+hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "4b2db88329881496f2c1311ec43f22f86d582008", version = "=0.3.0" }
+hayro-cmap = { git = "https://github.com/storytold/craft-libs", rev = "4b2db88329881496f2c1311ec43f22f86d582008", version = "=0.1.0" }
+hayro-postscript = { git = "https://github.com/storytold/craft-libs", rev = "4b2db88329881496f2c1311ec43f22f86d582008", version = "=0.1.0" }
+linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "4b2db88329881496f2c1311ec43f22f86d582008" }
+vello_common = { git = "https://github.com/storytold/craft-libs", rev = "4b2db88329881496f2c1311ec43f22f86d582008" }
+vello_cpu = { git = "https://github.com/storytold/craft-libs", rev = "4b2db88329881496f2c1311ec43f22f86d582008" }

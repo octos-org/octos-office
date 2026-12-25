@@ -1,9 +1,9 @@
 # octos-office
 
-Standalone **CLI + MCP Server** (stdio + HTTP) for **DOCX**, **XLSX**, and **native DeckCraft PPTX** authoring, slide rendering, visual review, and verified multi-role workflows for [Octos](https://github.com/octos-org/octos).
+Standalone **CLI + MCP Server** (stdio + HTTP) for **DOCX**, **XLSX**, **native DeckCraft PPTX**, and **native DesignCraft editorial publishing** (broadsheets, magazines, PDF/X-4, InDesign IDML) for [Octos](https://github.com/octos-org/octos).
 
-- **Pure Rust, zero Python/Node/LibreOffice**: links DeckCraft (`deckcraft-engine`, `deckcraft-text`, `deckcraft-pptx`, `deckcraft-mcp` @ `a812160f`) directly in-process for native PPTX DOM, text layout, OOXML read/write, and direct PNG slide rendering, plus Apple Vision OCR on macOS.
-- **Native MCP image return**: `pptx_tool` converts `model_media` previews (`review-overview.jpg`, `review_sheet`) directly into MCP `Content::Image` blocks for vision models.
+- **Pure Rust, zero Python/Node/LibreOffice**: links DeckCraft (`deckcraft-engine`, `deckcraft-text`, `deckcraft-pptx`, `deckcraft-mcp`) AND DesignCraft (`designcraft-engine`, `designcraft-render`, `designcraft-pdf`, `designcraft-doc` @ `v0.23.0`) directly in-process for native PPTX slides, print-grade multi-column broadsheet/magazine layout, PDF/X-4 & IDML export, `vello_cpu` PNG rendering, and Apple Vision OCR on macOS.
+- **Native MCP image return**: both `pptx_tool` and `designcraft_tool` convert `model_media` previews (`review-overview.jpg`, `review_sheet`, `inspect`) directly into MCP `Content::Image` blocks for vision models.
 - **Generic workflow driver**: exposes `workflow_driver` (`op: prepare | next | finalize`) for `octos-harness`'s domain-agnostic `workflow_run` loop (`workflow: "pptx_editable"`, plus `workflow: "pptx_restyle"` defaulting to pure-Rust `code` mode via `restyle_sdk.rs` + `rustc` with strict geometry/blank-plate audits, side-by-side `compare_jpg`, and verbatim `verify_restyle`).
 - **Bundled fonts for release builds**: source `scripts/prepare-pptx-fonts.sh` before `cargo build --release` (done automatically by `octos ext install office`).
 
@@ -31,6 +31,9 @@ octos-office mcp --http 127.0.0.1:8094
 # Direct native DeckCraft PPTX JSON stdin/stdout interface (parity with octos-pptx)
 echo '{"action":"doctor"}' | octos-office pptx-tool
 
+# Direct native DesignCraft editorial publishing JSON stdin/stdout interface
+echo '{"action":"doctor"}' | octos-office designcraft-tool
+
 # Direct DeckCraft headless MCP server over stdio
 octos-office deckcraft-mcp
 
@@ -49,6 +52,7 @@ octos-office fonts
 
 | Tool | Description |
 |---|---|
+| `designcraft_tool` | Full native DesignCraft editorial & print publishing: headless `.dcs` `build` → `.designcraft` / `PDF/X-4` / `.idml` with automatic overset/preflight/font/bounds/PDF-X audits, `vello_cpu` PNG `render`, pure-Rust `review_sheet` contact sheets, and cropped `inspect` (returned directly as MCP images) |
 | `pptx_tool` | Full native DeckCraft PPTX authoring, PNG rendering, OCR, layout/fit/patch, native QA, `restyle` (with `compare_jpg`, `opaque_artwork_covers`, `text_overflow`, `shape_hits_text`), `blank_clusters`, `ruler_preview`, `contact_sheet`, `verify_restyle`, `combine_restyle`, `restyle_sdk`, `review_sheet` / `review_pack` (with MCP image return), and per-page gates |
 | `workflow_driver` | Generic 3-verb (`prepare` / `next` / `finalize`) workflow driver consumed by `octos-harness`'s `workflow_run` (`workflow: "pptx_editable"` and `workflow: "pptx_restyle"` with default pure-Rust `code` mode or `"mode": "json"`) |
 | `office_create_docx` | Generate `.docx` (title, paragraphs, tables, images) |
