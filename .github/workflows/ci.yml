@@ -8,7 +8,9 @@ on:
 jobs:
   check:
     runs-on: octos-linux
-    timeout-minutes: 10
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

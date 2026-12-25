@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::{error, info};
 
-use crate::{docx, pptx, pptx_bridge, read, workflow, xlsx};
+use crate::{designcraft_bridge, docx, pptx, pptx_bridge, read, workflow, xlsx};
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -167,6 +167,7 @@ impl McpServer {
                 }
             },
             pptx_bridge::pptx_tool_definition(),
+            designcraft_bridge::designcraft_tool_definition(),
             workflow::workflow_driver_definition()
         ])
     }
@@ -282,6 +283,7 @@ fn call_tool_sync(workspace: &Path, name: &str, args: Value) -> Value {
             Err(e) => error_result(format!("invalid office_pack arguments: {e}")),
         },
         "pptx_tool" => pptx_bridge::pptx_mcp_result(workspace, args),
+        "designcraft_tool" => designcraft_bridge::designcraft_mcp_result(workspace, args),
         "workflow_driver" => workflow::call_workflow_driver(workspace, args),
         other => error_result(format!("unknown tool: {other}")),
     }

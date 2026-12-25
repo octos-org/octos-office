@@ -1,3 +1,4 @@
+mod designcraft_bridge;
 mod docx;
 mod fonts;
 mod mcp;
@@ -22,7 +23,7 @@ use serde::Deserialize;
 #[command(
     name = "octos-office",
     version,
-    about = "Standalone Office & PPTX CLI and MCP server for Octos (DOCX, XLSX, PPTX)"
+    about = "Standalone Office, Native DeckCraft PPTX & DesignCraft Editorial CLI and MCP server for Octos (DOCX, XLSX, PPTX, PDF/X-4, IDML)"
 )]
 struct Cli {
     /// Workspace root directory for generated files
@@ -53,6 +54,9 @@ enum Command {
     /// Run native DeckCraft PPTX tool via JSON stdin/stdout (CLI parity with octos-pptx)
     #[command(name = "pptx-tool", alias = "pptx_tool")]
     PptxTool,
+    /// Run native DesignCraft editorial publishing tool via JSON stdin/stdout
+    #[command(name = "designcraft-tool", alias = "designcraft_tool")]
+    DesigncraftTool,
     /// Run the DeckCraft headless MCP server over stdio
     #[command(name = "deckcraft-mcp")]
     DeckcraftMcp,
@@ -140,6 +144,13 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::DesigncraftTool => {
+            let code = designcraft_bridge::run_designcraft_cli(&workspace)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Command::DeckcraftMcp => pptx_bridge::run_deckcraft_mcp(&workspace),
         Command::RestyleSdk { output } => {
             if let Some(parent) = output.parent()
@@ -172,7 +183,25 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
+
+        // Native DesignCraft editorial doctor + build check via MCP
+        let dc_doc = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": {
+                    "name": "designcraft_tool",
+                    "arguments": { "action": "doctor" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(dc_doc["result"]["isError"], false);
+        let dc_json: serde_json::Value =
+            serde_json::from_str(dc_doc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(dc_json["runtime"], "rust");
+        assert_eq!(dc_json["engine"], "designcraft");
+        assert_eq!(dc_json["external_cli_required"], false);
 
         // Native DeckCraft PPTX doctor check via MCP
         let r = srv

@@ -1,0 +1,177 @@
+{
+  "tools": [
+    {
+      "name": "designcraft_tool",
+      "description": "Pure-Rust DesignCraft editorial & print publishing tool (newspapers, broadsheets, magazines, print reports). Supports headless .dcs script compilation, native .designcraft save, PDF/X-4 & Adobe InDesign IDML export, PDF/X validation, automatic overset/preflight/font/bounds audits, fast vello_cpu PNG rendering, pure-Rust contact-sheet review_sheet composition, and cropped page visual inspection (returned directly as inline MCP images). No Python, LibreOffice, or external CLI required.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "help",
+              "doctor",
+              "commands",
+              "describe",
+              "build",
+              "render",
+              "validate_pdf",
+              "review_sheet",
+              "inspect"
+            ],
+            "description": "Action to perform. Start with `doctor` to inspect exact installed fonts and runtime capabilities, `commands`/`describe` to inspect .dcs command schemas, `build` to compile/export/audit/render in one call, and `review_sheet`/`inspect` to visually examine rendered pages."
+          },
+          "filter": {
+            "type": "string",
+            "description": "For `commands`: case-insensitive substring filter."
+          },
+          "command": {
+            "type": "string",
+            "description": "For `describe`: exact DesignCraft command id (e.g. `table.setCell`, `object.textWrap`)."
+          },
+          "open": {
+            "type": "string",
+            "description": "For `build`: optional workspace-relative `.designcraft` or `.idml` file to open before running script steps."
+          },
+          "script_path": {
+            "type": "string",
+            "description": "For `build`: workspace-relative path to a `.dcs` command script file."
+          },
+          "script": {
+            "type": "string",
+            "description": "For `build`: inline `.dcs` script text (alternative to `script_path` or `steps`)."
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "command": { "type": "string" },
+                "params": { "type": "object" }
+              },
+              "required": ["command"]
+            },
+            "description": "For `build`: structured JSON command steps (alternative to `script_path` or `script`)."
+          },
+          "keep_going": {
+            "type": "boolean",
+            "description": "For `build`: continue executing remaining steps after an error (default false)."
+          },
+          "save": {
+            "type": "string",
+            "description": "For `build`: workspace-relative output path for native `.designcraft` document."
+          },
+          "export_pdf": {
+            "type": "string",
+            "description": "For `build`: workspace-relative output path for print PDF (defaults to PDF/X-4 via `pdf_standard`)."
+          },
+          "pdf_standard": {
+            "type": "string",
+            "enum": ["x4", "x1a", "a2b", "none"],
+            "description": "For `build`: PDF export standard (default `x4` for print-ready PDF/X-4)."
+          },
+          "export_idml": {
+            "type": "string",
+            "description": "For `build`: workspace-relative output path for Adobe InDesign `.idml`."
+          },
+          "export_epub": {
+            "type": "string",
+            "description": "For `build`: optional workspace-relative output path for `.epub`."
+          },
+          "export_html": {
+            "type": "string",
+            "description": "For `build`: optional workspace-relative output path for `.html`."
+          },
+          "export_pptx": {
+            "type": "string",
+            "description": "For `build`: optional workspace-relative output path for `.pptx`."
+          },
+          "render_dir": {
+            "type": "string",
+            "description": "For `build`: workspace-relative directory to render `page-001.png`..`page-NNN.png`."
+          },
+          "gallery": {
+            "type": "string",
+            "description": "For `build`: workspace-relative output `.jpg` path for a pure-Rust multi-page contact sheet (also returned inline as an MCP image)."
+          },
+          "gallery_columns": {
+            "type": "integer",
+            "description": "For `build` gallery: number of columns (default 3)."
+          },
+          "gallery_tile_width": {
+            "type": "integer",
+            "description": "For `build` gallery: tile width in pixels (default 900)."
+          },
+          "min_ppi": {
+            "type": "number",
+            "description": "For `build`: minimum image PPI for preflight.run (default 100)."
+          },
+          "validate_pdf": {
+            "type": "boolean",
+            "description": "For `build`: run PDF/X validation when `export_pdf` is set (default true)."
+          },
+          "include_results": {
+            "type": "boolean",
+            "description": "For `build`: include raw per-step results array in output JSON (default false to keep responses compact)."
+          },
+          "input": {
+            "type": "string",
+            "description": "For `render`, `review_sheet`, or `inspect`: workspace-relative `.designcraft` file path."
+          },
+          "inputs": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "For `review_sheet`: list of workspace-relative PNG/JPEG image paths to compose into a contact sheet."
+          },
+          "path": {
+            "type": "string",
+            "description": "For `validate_pdf` or `inspect`: workspace-relative file path (PDF or rendered PNG/JPEG)."
+          },
+          "standard": {
+            "type": "string",
+            "enum": ["x4", "x1a"],
+            "description": "For `validate_pdf`: explicit PDF/X standard (`x4` or `x1a`); auto-detected if omitted."
+          },
+          "page": {
+            "type": "integer",
+            "description": "For `render` or `inspect`: 1-based page number."
+          },
+          "scale": {
+            "type": "number",
+            "description": "Render scale in px/pt (default 1.6)."
+          },
+          "output": {
+            "type": "string",
+            "description": "For `render`, `review_sheet`, or `inspect`: workspace-relative output image path."
+          },
+          "output_dir": {
+            "type": "string",
+            "description": "For `render`: workspace-relative directory for rendering all pages (`page-001.png`..)."
+          },
+          "columns": {
+            "type": "integer",
+            "description": "For `review_sheet`: grid columns (default 3)."
+          },
+          "tile_width": {
+            "type": "integer",
+            "description": "For `review_sheet`: tile width in pixels (default 960)."
+          },
+          "crop": {
+            "type": "array",
+            "items": { "type": "number" },
+            "description": "For `inspect`: optional normalized `[x0, y0, x1, y1]` crop box in `0.0..1.0`."
+          },
+          "max_dim": {
+            "type": "integer",
+            "description": "For `inspect` or inline preview: maximum pixel dimension of returned JPEG (default 1600)."
+          },
+          "attach_media": {
+            "type": "boolean",
+            "description": "Attach compact JPEG preview(s) to `model_media` for inline MCP image return (default true for `review_sheet`, `inspect`, and `build` with `gallery`)."
+          }
+        },
+        "required": ["action"]
+      }
+    }
+  ]
+}
