@@ -1,0 +1,19 @@
+[package]
+name = "octos-wordcraft"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Headless pure-Rust WordCraft document engine and rasterizer for Octos Office"
+
+[dependencies]
+eyre = "0.6"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wordcraft-doc = { git = "https://github.com/storytold/wordcraft", rev = "698928a4827109dd1950440645dc412356da6c59" }
+wordcraft-engine = { git = "https://github.com/storytold/wordcraft", rev = "698928a4827109dd1950440645dc412356da6c59" }
+wordcraft-render = { git = "https://github.com/storytold/wordcraft", rev = "698928a4827109dd1950440645dc412356da6c59" }
+
+[lints.rust]
+unsafe_code = "forbid"

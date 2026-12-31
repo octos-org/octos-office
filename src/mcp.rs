@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::{error, info};
 
-use crate::{designcraft_bridge, docx, pptx, pptx_bridge, read, workflow, xlsx};
+use crate::{
+    designcraft_bridge, docx, gridcraft_bridge, pdfcraft_bridge, pptx, pptx_bridge, read,
+    wordcraft_bridge, workflow, xlsx,
+};
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -168,6 +171,9 @@ impl McpServer {
             },
             pptx_bridge::pptx_tool_definition(),
             designcraft_bridge::designcraft_tool_definition(),
+            gridcraft_bridge::gridcraft_tool_definition(),
+            wordcraft_bridge::wordcraft_tool_definition(),
+            pdfcraft_bridge::pdfcraft_tool_definition(),
             workflow::workflow_driver_definition()
         ])
     }
@@ -284,6 +290,9 @@ fn call_tool_sync(workspace: &Path, name: &str, args: Value) -> Value {
         },
         "pptx_tool" => pptx_bridge::pptx_mcp_result(workspace, args),
         "designcraft_tool" => designcraft_bridge::designcraft_mcp_result(workspace, args),
+        "gridcraft_tool" => gridcraft_bridge::gridcraft_mcp_result(workspace, args),
+        "wordcraft_tool" => wordcraft_bridge::wordcraft_mcp_result(workspace, args),
+        "pdfcraft_tool" => pdfcraft_bridge::pdfcraft_mcp_result(workspace, args),
         "workflow_driver" => workflow::call_workflow_driver(workspace, args),
         other => error_result(format!("unknown tool: {other}")),
     }

@@ -1,0 +1,161 @@
+{
+  "tools": [
+    {
+      "name": "wordcraft_tool",
+      "description": "Pure-Rust WordCraft word processor, converter, and page rasterizer for Octos Office (.docx, .docm, .doc, .odt, .rtf, .md, .html, .tex, .txt, .pdf, .png). Supports full Word layout and command scripting, native Markdown/HTML-to-DOCX authoring, lossless format conversion, PDF export, and vello_cpu page PNG rendering with inline contact-sheet visual inspection (returned directly as MCP images). Zero Python or LibreOffice required.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "help",
+              "doctor",
+              "commands",
+              "describe",
+              "inspect",
+              "convert",
+              "render",
+              "build"
+            ],
+            "description": "Action to perform. Start with `doctor` to inspect capabilities, `commands`/`describe` to explore WordCraft's command catalog, `inspect` to analyze a document's text/structure/layout, `convert` to convert between formats (e.g. .md -> .docx, .docx -> .pdf), `render` to rasterize pages to PNG + contact sheet, or `build` to author/edit/export/render in one call."
+          },
+          "filter": {
+            "type": "string",
+            "description": "For `commands`: case-insensitive substring filter on command id, label, or ribbon location."
+          },
+          "command": {
+            "type": "string",
+            "description": "For `describe`: exact WordCraft command id (e.g. `insert.table`, `format.bold`, `page.margins`)."
+          },
+          "path": {
+            "type": "string",
+            "description": "For `inspect` or `render`: workspace-relative path to a document (.docx, .doc, .odt, .rtf, .md, .html, .tex, .txt)."
+          },
+          "input": {
+            "type": "string",
+            "description": "For `convert` or `render`: workspace-relative input document path."
+          },
+          "output": {
+            "type": "string",
+            "description": "For `convert` or single-page `render`: workspace-relative output path."
+          },
+          "output_dir": {
+            "type": "string",
+            "description": "For `render`: workspace-relative directory for rendering all pages (`page-001.png`..)."
+          },
+          "open": {
+            "type": "string",
+            "description": "For `build`: optional workspace-relative existing document to open before running `steps`."
+          },
+          "markdown": {
+            "type": "string",
+            "description": "For `build`: optional inline Markdown content to import as a richly formatted Word document before running `steps`."
+          },
+          "html": {
+            "type": "string",
+            "description": "For `build`: optional inline HTML content to import as a Word document before running `steps`."
+          },
+          "template": {
+            "type": "string",
+            "enum": ["blank", "sample", "letter", "resume", "report"],
+            "description": "For `build`: optional built-in WordCraft template when `open`, `markdown`, and `html` are omitted."
+          },
+          "password": {
+            "type": "string",
+            "description": "Optional password for opening a password-protected .docx or .odt document."
+          },
+          "text": {
+            "type": "boolean",
+            "description": "For `inspect`: include extracted plain text in the response (default true)."
+          },
+          "steps": {
+            "type": "array",
+            "description": "For `build`: ordered WordCraft engine commands (`[{ command, params }]`) executed after opening/importing.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "command": { "type": "string" },
+                "params": { "type": "object" }
+              },
+              "required": ["command"]
+            }
+          },
+          "keep_going": {
+            "type": "boolean",
+            "description": "For `build`: continue running remaining `steps` after a step error (default false)."
+          },
+          "save": {
+            "type": "string",
+            "description": "For `build`: workspace-relative output path (`.docx` recommended; also `.odt`, `.rtf`, `.md`, `.html`, `.txt`, `.pdf`)."
+          },
+          "export_pdf": {
+            "type": "string",
+            "description": "For `build`: optional workspace-relative `.pdf` export path."
+          },
+          "export_html": {
+            "type": "string",
+            "description": "For `build`: optional workspace-relative `.html` export path."
+          },
+          "export_markdown": {
+            "type": "string",
+            "description": "For `build`: optional workspace-relative `.md` export path."
+          },
+          "export_rtf": {
+            "type": "string",
+            "description": "For `build`: optional workspace-relative `.rtf` export path."
+          },
+          "export_odt": {
+            "type": "string",
+            "description": "For `build`: optional workspace-relative `.odt` export path."
+          },
+          "export_txt": {
+            "type": "string",
+            "description": "For `build`: optional workspace-relative `.txt` export path."
+          },
+          "markup": {
+            "type": "boolean",
+            "description": "Show tracked changes markup in PDF/render/export (default false)."
+          },
+          "comments": {
+            "type": "boolean",
+            "description": "Include comments in markup export (default false)."
+          },
+          "page": {
+            "type": "integer",
+            "description": "For `render`: optional 1-based page number to render a single page."
+          },
+          "scale": {
+            "type": "number",
+            "description": "For `render` or `build`: raster scale in px/pt (default 1.5)."
+          },
+          "render_dir": {
+            "type": "string",
+            "description": "For `build`: optional workspace-relative directory to render `page-001.png`..`page-NNN.png`."
+          },
+          "gallery": {
+            "type": "string",
+            "description": "For `build` or `render`: workspace-relative `.jpg` path for a pure-Rust multi-page contact sheet (returned inline as an MCP image)."
+          },
+          "gallery_columns": {
+            "type": "integer",
+            "description": "For `gallery`: number of columns (default 3)."
+          },
+          "gallery_tile_width": {
+            "type": "integer",
+            "description": "For `gallery`: tile width in pixels (default 860)."
+          },
+          "attach_media": {
+            "type": "boolean",
+            "description": "Attach compact JPEG preview(s) to `model_media` for inline MCP image return (default true when `gallery` or single-page `render` is used)."
+          },
+          "include_results": {
+            "type": "boolean",
+            "description": "For `build`: include raw per-step command results (default false)."
+          }
+        },
+        "required": ["action"]
+      }
+    }
+  ]
+}
