@@ -1,14 +1,17 @@
 mod designcraft_bridge;
 mod docx;
 mod fonts;
+mod gridcraft_bridge;
 mod mcp;
 mod ooxml;
+mod pdfcraft_bridge;
 mod pptx;
 mod pptx_bridge;
 mod pptx_direct;
 mod pptx_packed;
 mod pptx_restyle;
 mod read;
+mod wordcraft_bridge;
 mod workflow;
 mod xlsx;
 
@@ -23,7 +26,7 @@ use serde::Deserialize;
 #[command(
     name = "octos-office",
     version,
-    about = "Standalone Office, Native DeckCraft PPTX & DesignCraft Editorial CLI and MCP server for Octos (DOCX, XLSX, PPTX, PDF/X-4, IDML)"
+    about = "Standalone pure-Rust StoryTold Office CLI and MCP server for Octos (GridCraft XLSX, WordCraft DOCX, PdfCraft PDF, DeckCraft PPTX, DesignCraft Editorial)"
 )]
 struct Cli {
     /// Workspace root directory for generated files
@@ -57,6 +60,15 @@ enum Command {
     /// Run native DesignCraft editorial publishing tool via JSON stdin/stdout
     #[command(name = "designcraft-tool", alias = "designcraft_tool")]
     DesigncraftTool,
+    /// Run native GridCraft spreadsheet engine tool via JSON stdin/stdout
+    #[command(name = "gridcraft-tool", alias = "gridcraft_tool")]
+    GridcraftTool,
+    /// Run native WordCraft document engine tool via JSON stdin/stdout
+    #[command(name = "wordcraft-tool", alias = "wordcraft_tool")]
+    WordcraftTool,
+    /// Run native PdfCraft PDF engine tool via JSON stdin/stdout
+    #[command(name = "pdfcraft-tool", alias = "pdfcraft_tool")]
+    PdfcraftTool,
     /// Run the DeckCraft headless MCP server over stdio
     #[command(name = "deckcraft-mcp")]
     DeckcraftMcp,
@@ -151,6 +163,27 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::GridcraftTool => {
+            let code = gridcraft_bridge::run_gridcraft_cli(&workspace)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Command::WordcraftTool => {
+            let code = wordcraft_bridge::run_wordcraft_cli(&workspace)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Command::PdfcraftTool => {
+            let code = pdfcraft_bridge::run_pdfcraft_cli(&workspace)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Command::DeckcraftMcp => pptx_bridge::run_deckcraft_mcp(&workspace),
         Command::RestyleSdk { output } => {
             if let Some(parent) = output.parent()
@@ -183,7 +216,32 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
+
+        // Native GridCraft, WordCraft, and PdfCraft doctor checks via MCP
+        for (tool_name, expected_engine) in [
+            ("gridcraft_tool", "gridcraft"),
+            ("wordcraft_tool", "wordcraft"),
+            ("pdfcraft_tool", "pdfcraft"),
+        ] {
+            let resp = srv
+                .handle_message(json!({
+                    "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                    "params": {
+                        "name": tool_name,
+                        "arguments": { "action": "doctor" }
+                    }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(resp["result"]["isError"], false, "{tool_name}: {resp}");
+            let body: serde_json::Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(body["runtime"], "rust");
+            assert_eq!(body["engine"], expected_engine);
+            assert_eq!(body["external_cli_required"], false);
+        }
 
         // Native DesignCraft editorial doctor + build check via MCP
         let dc_doc = srv

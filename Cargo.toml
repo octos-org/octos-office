@@ -1,6 +1,13 @@
 [workspace]
 resolver = "3"
-members = [".", "crates/pptx-runtime", "crates/designcraft-runtime"]
+members = [
+    ".",
+    "crates/pptx-runtime",
+    "crates/designcraft-runtime",
+    "crates/gridcraft-runtime",
+    "crates/wordcraft-runtime",
+    "crates/pdfcraft-runtime",
+]
 
 [profile.dev]
 debug = "line-tables-only"
@@ -17,7 +24,7 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
-description = "Standalone Office, Native DeckCraft PPTX & DesignCraft Editorial CLI and MCP server for Octos (DOCX, XLSX, PPTX, PDF/X-4, IDML)"
+description = "Standalone pure-Rust StoryTold Office CLI and MCP server for Octos (GridCraft XLSX, WordCraft DOCX, PdfCraft PDF, DeckCraft PPTX, DesignCraft Editorial)"
 repository = "https://github.com/octos-org/octos-office"
 
 [[bin]]
@@ -31,7 +38,10 @@ clap = { version = "4", features = ["derive", "env"] }
 eyre = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 octos-designcraft = { path = "crates/designcraft-runtime" }
+octos-gridcraft = { path = "crates/gridcraft-runtime" }
+octos-pdfcraft = { path = "crates/pdfcraft-runtime" }
 octos-pptx = { path = "crates/pptx-runtime" }
+octos-wordcraft = { path = "crates/wordcraft-runtime" }
 quick-xml = "0.38"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

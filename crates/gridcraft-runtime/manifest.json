@@ -1,0 +1,144 @@
+{
+  "tools": [
+    {
+      "name": "gridcraft_tool",
+      "description": "Pure-Rust GridCraft spreadsheet engine for Octos Office (.xlsx, .xlsm, .xls, .ods, .csv, .tsv, .json, .html, .pdf). Supports real Excel formula parsing and recalculation across 400+ functions, formula error auditing (#REF!/#DIV/0!/#VALUE!/#NAME?/#N/A), multi-sheet declarative authoring, full GridCraft command scripting (charts, pivots, formatting, conditional formats, sort/filter, freeze panes), range/markdown reading, ad-hoc formula evaluation, and PDF/CSV/HTML export. Zero Python or LibreOffice required.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "help",
+              "doctor",
+              "commands",
+              "describe",
+              "functions",
+              "inspect",
+              "read",
+              "evaluate",
+              "build"
+            ],
+            "description": "Action to perform. Use `doctor` to inspect runtime capabilities, `commands`/`describe`/`functions` to explore GridCraft's command & formula catalog, `inspect` to audit an existing workbook (sheets, formulas, calculated values, errors), `read` to read a range or Markdown table, `evaluate` to evaluate a formula against a workbook, and `build` to create or edit and recalculate/export a workbook in one call."
+          },
+          "filter": {
+            "type": "string",
+            "description": "For `commands` or `functions`: case-insensitive substring filter."
+          },
+          "category": {
+            "type": "string",
+            "description": "For `functions`: optional Excel function category filter (e.g. `Financial`, `Lookup`, `Math`)."
+          },
+          "command": {
+            "type": "string",
+            "description": "For `describe`: exact GridCraft command id (e.g. `range.setValues`, `insert.chart`, `home.numberFormat`)."
+          },
+          "path": {
+            "type": "string",
+            "description": "For `inspect`, `read`, or `evaluate`: workspace-relative path to a spreadsheet (.xlsx, .xls, .ods, .csv, .tsv, .json)."
+          },
+          "open": {
+            "type": "string",
+            "description": "For `build`: optional workspace-relative existing workbook to open before applying `sheets`/`steps`."
+          },
+          "sample": {
+            "type": "string",
+            "enum": ["budget", "sales", "grades"],
+            "description": "For `build`: optional built-in sample workbook to start from when `open` is omitted."
+          },
+          "password": {
+            "type": "string",
+            "description": "Optional password for opening a password-protected workbook."
+          },
+          "sheet": {
+            "type": "string",
+            "description": "For `read` or `evaluate`: optional sheet name (defaults to active/first sheet)."
+          },
+          "range": {
+            "type": "string",
+            "description": "For `read`: optional A1 range (e.g. `A1:F20`); defaults to the used range."
+          },
+          "formulas": {
+            "type": "boolean",
+            "description": "For `read`: include raw formula strings alongside evaluated values (default false)."
+          },
+          "formatted": {
+            "type": "boolean",
+            "description": "For `read`: return number-formatted display strings (default true)."
+          },
+          "markdown": {
+            "type": "boolean",
+            "description": "For `read`: also return a Markdown table string via `edit.copyMarkdown` (default false)."
+          },
+          "formula": {
+            "type": "string",
+            "description": "For `evaluate`: Excel formula to evaluate (e.g. `=SUM(B2:B10)`)."
+          },
+          "cell": {
+            "type": "string",
+            "description": "For `evaluate`: optional cell context for relative references (e.g. `C10`)."
+          },
+          "sheets": {
+            "type": "array",
+            "description": "For `build`: declarative sheets to create/populate before `steps`. Values starting with `=` are parsed as Excel formulas and recalculated.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": { "type": "string" },
+                "start": { "type": "string", "description": "Top-left cell (default `A1`)." },
+                "rows": {
+                  "type": "array",
+                  "items": { "type": "array" }
+                },
+                "parse": { "type": "boolean", "description": "Typed string parsing for dates/numbers (default true)." },
+                "header_bold": { "type": "boolean", "description": "Bold the first row (default true)." }
+              },
+              "required": ["name", "rows"]
+            }
+          },
+          "steps": {
+            "type": "array",
+            "description": "For `build`: ordered GridCraft engine commands (`[{ command, params }]`) executed after `open`/`sheets`.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "command": { "type": "string" },
+                "params": { "type": "object" }
+              },
+              "required": ["command"]
+            }
+          },
+          "keep_going": {
+            "type": "boolean",
+            "description": "For `build`: continue running remaining `steps` after a step error (default false)."
+          },
+          "save": {
+            "type": "string",
+            "description": "For `build`: workspace-relative output path (`.xlsx` by default; also `.csv`, `.tsv`, `.json`, `.html`, `.pdf`)."
+          },
+          "export_pdf": {
+            "type": "string",
+            "description": "For `build`: optional workspace-relative `.pdf` export path."
+          },
+          "export_csv": {
+            "type": "string",
+            "description": "For `build`: optional workspace-relative `.csv` export path."
+          },
+          "export_html": {
+            "type": "string",
+            "description": "For `build`: optional workspace-relative `.html` export path."
+          },
+          "export_json": {
+            "type": "string",
+            "description": "For `build`: optional workspace-relative `.json` export path."
+          },
+          "include_results": {
+            "type": "boolean",
+            "description": "For `build`: include raw per-step results array in response (default false)."
+          }
+        },
+        "required": ["action"]
+      }
+    }
+  ]
+}

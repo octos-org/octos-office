@@ -1,0 +1,148 @@
+{
+  "tools": [
+    {
+      "name": "pdfcraft_tool",
+      "description": "Pure-Rust PdfCraft engine for Octos Office. Inspect, extract text, visually render pages (with inline contact-sheet MCP image return), merge/combine, split, rotate, delete/reorder pages, edit/replace text, fill forms, add/list comments & bookmarks, redact, optimize, flatten, verify PDF/A & print readiness, compare PDFs, and export PDFs to .docx/.md/.html/.rtf/.pptx. Zero Python, Poppler, Ghostscript, or LibreOffice required.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "help",
+              "doctor",
+              "tools",
+              "describe",
+              "inspect",
+              "extract_text",
+              "render",
+              "export",
+              "combine",
+              "split",
+              "run"
+            ],
+            "description": "Action to perform. Use `doctor` to inspect capabilities, `tools`/`describe` to discover all 100+ native PdfCraft tools, `inspect` to read metadata/pages/bookmarks/fonts/forms, `extract_text` to extract text in reading order, `render` to render page PNGs + contact sheet, `export` to convert PDF to DOCX/MD/HTML/RTF/PPTX, `combine`/`split` for multi-file assembly, or `run` to invoke any PdfCraft tool or multi-step pipeline."
+          },
+          "filter": {
+            "type": "string",
+            "description": "For `tools`: case-insensitive substring filter on tool name, title, or description."
+          },
+          "tool": {
+            "type": "string",
+            "description": "For `describe` or `run`: exact PdfCraft automation tool name (e.g. `page_rotate`, `text_find`, `redact_apply`, `form_fill`, `pdfa_verify`, `doc_compare`)."
+          },
+          "args": {
+            "type": "object",
+            "description": "For `run`: JSON arguments object passed to `tool`."
+          },
+          "steps": {
+            "type": "array",
+            "description": "For `run`: ordered sequence of `{ tool, args }` steps executed in one PdfCraft session (if `open` is provided, document id `1` is already open).",
+            "items": {
+              "type": "object",
+              "properties": {
+                "tool": { "type": "string" },
+                "args": { "type": "object" }
+              },
+              "required": ["tool"]
+            }
+          },
+          "open": {
+            "type": "string",
+            "description": "For `run`: optional workspace-relative PDF path opened first (assigned `doc: 1`)."
+          },
+          "save": {
+            "type": "string",
+            "description": "For `run`: optional workspace-relative output PDF path to save `doc: 1` after `steps` complete."
+          },
+          "path": {
+            "type": "string",
+            "description": "For `inspect`, `extract_text`, `render`, `export`, or `split`: workspace-relative PDF file path."
+          },
+          "input": {
+            "type": "string",
+            "description": "Alias for `path`."
+          },
+          "inputs": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "For `combine`: ordered workspace-relative file paths (PDFs or images) to combine (at least 2)."
+          },
+          "password": {
+            "type": "string",
+            "description": "Optional password for opening an encrypted PDF."
+          },
+          "pages": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 1 },
+            "description": "For `extract_text` or `render`: optional 1-based page numbers (defaults to all pages)."
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "For `render`: optional single 1-based page number."
+          },
+          "dpi": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 600,
+            "description": "For `render`: rasterization DPI (default 120)."
+          },
+          "format": {
+            "type": "string",
+            "enum": ["text", "html"],
+            "description": "For `extract_text`: optional output format (`text` or `html`)."
+          },
+          "html_mode": {
+            "type": "string",
+            "enum": ["rich", "simple"],
+            "description": "For `export` to `.html`: styling mode (`rich` or `simple`)."
+          },
+          "output": {
+            "type": "string",
+            "description": "For `export`, `combine`, or single-page `render`: workspace-relative output path."
+          },
+          "output_dir": {
+            "type": "string",
+            "description": "For `split`, multi-page `render`, or `run` (for PNG outputs): workspace-relative output directory."
+          },
+          "every": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "For `split`: split every N pages."
+          },
+          "before": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 1 },
+            "description": "For `split`: start a new part before these 1-based page numbers."
+          },
+          "bookmarks": {
+            "type": "boolean",
+            "description": "For `split`: split at top-level bookmarks."
+          },
+          "max_mb": {
+            "type": "number",
+            "description": "For `split`: approximate maximum MB per split file."
+          },
+          "gallery": {
+            "type": "string",
+            "description": "For `render`: workspace-relative `.jpg` path for a pure-Rust multi-page contact sheet (returned inline as an MCP image)."
+          },
+          "gallery_columns": {
+            "type": "integer",
+            "description": "For `gallery`: number of columns (default 3)."
+          },
+          "gallery_tile_width": {
+            "type": "integer",
+            "description": "For `gallery`: tile width in pixels (default 860)."
+          },
+          "attach_media": {
+            "type": "boolean",
+            "description": "Attach rendered preview(s) to `model_media` for inline MCP image return (default true when `gallery`, single-page `render`, or `run` produces PNGs)."
+          }
+        },
+        "required": ["action"]
+      }
+    }
+  ]
+}
